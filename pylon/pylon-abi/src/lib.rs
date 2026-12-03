@@ -368,13 +368,19 @@ pub const PYLON_HOST_PAGE_SIZE: usize = 8192;
 /// Size in bytes of the shared memory file: the shared page, then the host page.
 pub const PYLON_SHM_FILE_SIZE: usize = PYLON_HOST_PAGE_OFFSET + PYLON_HOST_PAGE_SIZE;
 
-/// Header of the [`PylonHostPage`], written once by the VMM at VM creation.
+/// Header of the [`PylonHostPage`], written by the VMM at VM creation.
 #[repr(C, align(64))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct PylonHostHeader {
     pub magic: u64,
     pub version: u32,
-    pub _reserved: [u8; 52],
+    /// Non-zero while `pylond`'s engine may be asleep (`spec/11-adaptive-engine.md` §3.5).
+    /// Written by `pylond`. A VMM that gave `pylond` an engine doorbell writes it after it
+    /// publishes a vCPU state, if this is set, so the engine notices at once. Taken from bytes
+    /// that were reserved (zero), so the host page version doesn't change: a VMM that doesn't
+    /// read it never rings, and a `pylond` that doesn't write it is never asleep.
+    pub engine_waiting: AtomicU32,
+    pub _reserved: [u8; 48],
 }
 
 impl PylonHostHeader {
@@ -384,7 +390,8 @@ impl PylonHostHeader {
         Self {
             magic: PYLON_HOST_MAGIC,
             version: PYLON_HOST_VERSION,
-            _reserved: [0u8; 52],
+            engine_waiting: AtomicU32::new(0),
+            _reserved: [0u8; 48],
         }
     }
 
@@ -523,6 +530,7 @@ const _: () = {
     assert!(offset_of!(PylonSharedPage, telemetry) == 64);
     assert!(offset_of!(PylonSharedPage, vcpus) == 128);
     assert!(size_of::<PylonHostHeader>() == 64);
+    assert!(offset_of!(PylonHostHeader, engine_waiting) == 12);
     assert!(size_of::<PylonHostVcpuSlot>() == 64);
     assert!(align_of::<PylonHostVcpuSlot>() == 64);
     assert!(offset_of!(PylonHostVcpuSlot, host_tid) == 4);

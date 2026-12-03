@@ -86,7 +86,7 @@ wait, an `eventfd`, and a BPF ring buffer.
 | A vCPU giving its core back (`PARKED`, `yield_count` moved, no revocation) | VMM | Any time | VMM doorbell (§3.5) |
 | A `PARKED` vCPU becoming `RUNNING` without a core | VMM | Any time | VMM doorbell |
 | `woken` mask bits set | `scx_pylon` | Any time | BPF ring buffer (§3.6) |
-| VM registered, removed, policy changed | Plane 1 | Rare | Control `eventfd` (§3.7) |
+| VM registered, removed, policy changed | Plane 1 | Rare | Fallback sweep (§3.7) |
 | `runnable_threads`, `head_wait_tsc`, `guest_heartbeat`, `stranded_work_bitmap`, `in_critical_section` | Guest agent / `pv-pylon` (untrusted) | Every 1 to 50 ms | Fallback sweep (§3.4) |
 | `next_timer_tsc` (guest), `park_timer_deadline_tsc` (VMM) | Guest / VMM | When re-armed | Their value is a deadline (§3.3); a change by doorbell or fallback |
 | Host RX doorbell | Nobody yet (tests only) | — | Fallback sweep |
@@ -106,7 +106,7 @@ the metrics exporter reads them at most once a second.
   SWEEP --(nothing in flight, next deadline >= spin_us)--> ARM --> SLEEP
      ^                                                 |          |
      +--------------(the arming sweep acted)-----------+          |
-     +----(deadline, doorbell, BPF event, control, fallback)------+
+     +----(deadline, doorbell, BPF event, fallback)---------------+
 ```
 
 - **SWEEP.** As today: `poll_once`, then `pause_cycles` for
@@ -117,13 +117,15 @@ the metrics exporter reads them at most once a second.
   deadline is less than `spin_us` (default 20 µs) away: a sleep that
   short costs more than it saves.
 - **ARM.** The engine announces that it is going to sleep (§3.5,
-  §3.6), then sweeps once more. If that sweep acts or puts something in
-  flight, it goes back to SWEEP. This closes the race with a writer
-  that changed an input just before the announcement (§3.8).
+  §3.6), then sweeps once more and plans again from that sweep: if it
+  put something in flight or brought a deadline within `spin_us`, the
+  engine goes back to SWEEP. This closes the race with a writer that
+  changed an input just before the announcement (§3.8).
 - **SLEEP.** One wait, until the earliest of: the next deadline, the
   fallback (default 50 µs after the last sweep), or a readable
-  descriptor (VMM doorbells, the BPF ring buffer, the control
-  `eventfd`). Then it clears the announcement and sweeps.
+  descriptor (VMM doorbells, the BPF ring buffer). Then it sweeps and
+  plans again; the announcement stays until it goes back to SWEEP
+  (§3.8).
 
 With `TPAUSE` or `WFET`, a wait shorter than `spin_us` stays in
 `pause_cycles`, as today.
@@ -177,24 +179,25 @@ on bare metal (not yet measured): about 2% to 5% of a CPU.
 
 ### 3.5 VMM doorbell
 
-The VMM already passes `pylond` one `EventFd` per vCPU at registration.
-It passes one more, the **engine doorbell**, which `pylond` adds to the
-engine's wait set.
+`pylond` creates an `eventfd` per VM, the **engine doorbell**, and
+sends it to the VMM with its registration reply, attached (`SCM_RIGHTS`)
+to the reply's first byte. A VMM that reads the reply with `recvmsg`
+keeps it. One that reads it with `read`, as VMMs before this change do,
+gets the reply alone: the kernel closes the descriptor for it. An older
+`pylond` sends none. Either way the registration message itself doesn't
+change, so every combination of versions registers. The engine adds
+each VM's doorbell to its wait set.
 
 `pylond` announces its sleep in the host page header: a new field
 `engine_waiting` (`AtomicU32`, written by `pylond`, read by the VMM),
-taking 4 of the header's 52 reserved bytes. When the VMM:
-
-- publishes `PARKED` with no revocation pending (a core given back), or
-- publishes `RUNNING` for a vCPU with no core assigned,
-
-it stores the state, issues a full fence, reads `engine_waiting`, and
-writes the doorbell if it is set. A VMM that rings writes 1 to the
-`eventfd`; `pylond` drains it after the wait. An engine that is
-sweeping costs the VMM one load.
-
-During a revocation, the donor's `PARKED` needs no doorbell: the
-engine is in SWEEP.
+taking 4 of the header's 52 reserved bytes. After the VMM publishes a
+vCPU state (`PARKED` or `RUNNING`), it issues a full fence, reads
+`engine_waiting`, and writes the doorbell if it is set. That covers a
+core given back, a vCPU that starts running without a core, a guest
+timer published at a park, and the end of a park; a revocation's own
+`PARKED` rings too, but the engine is in SWEEP then and has the flag
+clear. `pylond` drains the doorbells after the wait. While the engine
+sweeps, the VMM pays one load.
 
 ### 3.6 `scx_pylon` events
 
@@ -216,9 +219,10 @@ to wake for.
 
 ### 3.7 Control plane
 
-Plane 1 writes a control `eventfd` after each `vm_snapshot.store` and
-each policy update. The engine needs no announcement for it: these are
-rare.
+A registration, a VM leaving or a policy change is noticed by the
+fallback sweep, within `fallback_us`. Each already takes milliseconds,
+so no event is needed. The engine refreshes its wait set when it sees a
+new VM snapshot.
 
 ### 3.8 Ordering
 
@@ -228,9 +232,13 @@ full fence, then reads `engine_waiting`; the engine stores
 writer sees `engine_waiting` and rings, or the engine's ARM sweep sees
 the input. A spurious ring only costs a sweep.
 
-`engine_waiting` is set in every host page and in the BPF control map,
-and cleared in all of them after the wait: at most 64 VMs, a store
-each.
+`engine_waiting` is set in every host page (and, from A4, the BPF
+control map) when the engine first plans a sleep, followed by the full
+fence and one more sweep. It stays set while the engine alternates
+between sleeps and single sweeps, and is cleared when the engine goes
+back to SWEEP. So the extra sweep is paid only on leaving SWEEP, and a
+state published while the engine is awake between sleeps costs one
+extra wake-up at most. At most 64 VMs: a store each.
 
 ### 3.9 Waking quickly
 
@@ -264,20 +272,25 @@ sweep, is measured (§6). If it is too long on a host, raising
   - `--engine-fallback-us` (default 50);
   - `--engine-spin-us` (default 20);
   - `--engine-resume-latency-us` (default 10; 0 leaves it alone).
-- Plane 1 accepts the doorbell `eventfd` at registration (optional:
-  an older VMM sends none) and writes the control `eventfd`.
+- Plane 1 creates each VM's doorbell and attaches it to the
+  registration reply.
 
 ### 4.2 VMM (`vmm/src/pylon.rs`)
 
-- Creates the doorbell `EventFd` and sends it with the others.
+- Receives the doorbell with the registration reply, and drops it when
+  the VM becomes unmanaged.
 - Rings it as in §3.5, where it publishes `PARKED` and `RUNNING`.
 
 ### 4.3 ABI (`pylon/pylon-abi`)
 
 - `PylonHostHeader` gains `engine_waiting: AtomicU32` from its reserved
-  bytes; the host page version goes up by one. The guest page and
-  `PYLON_ABI_VERSION` don't change.
-- The registration message gains an optional doorbell descriptor.
+  bytes. The host page version stays the same: `pylond` refuses a VMM
+  whose host page version differs from its own, so a new version would
+  keep old and new apart. A VMM that doesn't read the field never
+  rings, and a `pylond` that doesn't write it never sleeps. The guest
+  page and `PYLON_ABI_VERSION` don't change.
+- The registration reply may carry a descriptor; the request doesn't
+  change.
 
 ### 4.4 `scx_pylon`
 
@@ -285,11 +298,11 @@ sweep, is measured (§6). If it is too long on a host, raising
 
 ## 5. Compatibility
 
-- **Older VMM, newer `pylond`.** No doorbell: a core given back or an
-  unassigned `RUNNING` is noticed by the fallback sweep, within 50 µs.
-  The VM works; `pylond` logs that it has no doorbell.
-- **Newer VMM, older `pylond`.** `engine_waiting` stays 0: the VMM
-  never rings.
+- **Older VMM, newer `pylond`.** The VMM never takes the doorbell: a
+  core given back or an unassigned `RUNNING` is noticed by the fallback
+  sweep, within 50 µs. The VM works.
+- **Newer VMM, older `pylond`.** No doorbell arrives and
+  `engine_waiting` stays 0: the VMM never rings.
 - **Older `scx_pylon`.** It can't be: `pylond` loads its own.
 - **`poll` mode** is today's engine, and the default.
 
@@ -318,7 +331,7 @@ sweep, is measured (§6). If it is too long on a host, raising
 New metrics, in both modes:
 
 - `pylon_engine_busy_seconds_total`;
-- `pylon_engine_wakeups_total{reason="deadline|doorbell|bpf|control|fallback"}`;
+- `pylon_engine_wakeups_total{reason="deadline|fallback|doorbell|bpf"}`;
 - `pylon_engine_wake_latency_microseconds` (histogram, adaptive only).
 
 ## 7. Implementation Steps
@@ -327,7 +340,7 @@ New metrics, in both modes:
 |---|---|---|
 | **A1** | `next_deadline_tsc` and `in_flight` from `poll_once`; the busy metric. Engine still polls. | V1 and V2 pass. |
 | **A2** | `--engine-mode adaptive` with deadlines and the fallback only; §3.9. | The overcommit suite at a 50 µs fallback matches the measurement's 50 µs row; V5 measured. |
-| **A3** | VMM doorbell, control `eventfd`, host page field (§3.5, §3.7). | V6; the gives-back path wakes the engine in V3. |
+| **A3** | VMM doorbell and host page field (§3.5); Plane 1 changes by the fallback sweep (§3.7). | V6; the gives-back path wakes the engine in V3. |
 | **A4** | `scx_pylon` ring buffer (§3.6). | Woken vCPUs wake the engine in V3. |
 | **A5** | Bare-metal measurement on an x86_64 host, with its owner's approval. | V3 to V5 on x86_64; a decision on the default (§8). |
 | **A6** | aarch64: `WFET` for short waits, the same wait set. | V3 and V5 on the aarch64 reference host. |

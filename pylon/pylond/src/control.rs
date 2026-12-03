@@ -9,7 +9,7 @@ use std::future::Future;
 use std::io::{self, Read, Write};
 use std::mem::{size_of, size_of_val, zeroed};
 use std::net::Shutdown;
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{PermissionsExt, chown};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
@@ -29,7 +29,7 @@ use crate::{
     EngineCounters, Error, LATENCY_BUCKETS_US, LatencyHistogram, MAX_VM_SLOTS, VM_SLOT_NONE,
     VcpuThread, VmHandle, VmPolicyUpdateRequest, VmPolicyUpdateResponse, VmRegistrationRequest,
     VmRegistrationResponse, VmSnapshot, VmStats, VmStatsRequest, VmStatsResponse, WakeReason,
-    pin_current_thread_to_core,
+    create_eventfd, pin_current_thread_to_core,
 };
 
 /// Maximum number of file descriptors passed in a single `SCM_RIGHTS` registration message
@@ -483,6 +483,7 @@ async fn handle_client_connection(
         let req: VmRegistrationRequest = serde_json::from_slice(&payload).map_err(Error::Json)?;
         let expected_vcpus = req.num_vcpus as usize;
         let expected_fds = 1 + 2 * expected_vcpus;
+        let mut reply_doorbell: Option<OwnedFd> = None;
         let response = if fds.len() == expected_fds {
             let shm_fd = fds.remove(0);
             let wake_eventfds = fds.split_off(expected_vcpus);
@@ -499,6 +500,14 @@ async fn handle_client_connection(
                 .and_then(|handle| match peer_uid {
                     Some(uid) => handle.with_owner_uid(uid),
                     None => Ok(handle),
+                })
+                .and_then(|handle| {
+                    // `pylond` makes the engine doorbell and sends it with its reply
+                    // (`spec/11-adaptive-engine.md` §3.5): a VMM that doesn't take it never
+                    // rings, and one registering with an older `pylond` gets none.
+                    let doorbell = create_eventfd()?;
+                    reply_doorbell = Some(doorbell.try_clone().map_err(Error::Io)?);
+                    handle.with_engine_doorbell(doorbell)
                 })
                 .and_then(|handle| {
                     if !req.session {
@@ -562,7 +571,11 @@ async fn handle_client_connection(
             }
         };
 
-        match send_json_response_async(&stream, &response).await {
+        let doorbell = reply_doorbell
+            .as_ref()
+            .filter(|_| response.accepted)
+            .map(AsFd::as_fd);
+        match send_json_response_with_fd_async(&stream, &response, doorbell).await {
             // A VMM that gave up waiting has closed the socket.
             Err(Error::Io(err))
                 if matches!(
@@ -592,10 +605,33 @@ async fn send_json_response_async<T: serde::Serialize>(
     stream: &UnixStream,
     resp: &T,
 ) -> Result<(), Error> {
+    send_json_response_with_fd_async(stream, resp, None).await
+}
+
+/// Sends `resp`, with `fd` attached to its first byte if given. A reader that uses `read`
+/// rather than `recvmsg` gets the reply alone: the kernel closes the descriptor for it.
+async fn send_json_response_with_fd_async<T: serde::Serialize>(
+    stream: &UnixStream,
+    resp: &T,
+    fd: Option<BorrowedFd<'_>>,
+) -> Result<(), Error> {
     let mut encoded = serde_json::to_vec(resp).map_err(Error::Json)?;
     // A VMM with a session reads the reply up to here, as the connection stays open.
     encoded.push(b'\n');
     let mut written = 0usize;
+    if let Some(fd) = fd {
+        let raw = [fd.as_raw_fd()];
+        written = loop {
+            stream.ready(Interest::WRITABLE).await.map_err(Error::Io)?;
+            match stream.try_io(Interest::WRITABLE, || {
+                send_some_with_fds(stream.as_raw_fd(), &encoded, &raw)
+            }) {
+                Ok(n) => break n,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(err) => return Err(Error::Io(err)),
+            }
+        };
+    }
     while written < encoded.len() {
         stream.ready(Interest::WRITABLE).await.map_err(Error::Io)?;
         match stream.try_write(&encoded[written..]) {
@@ -682,6 +718,12 @@ pub fn query_vm_stats(socket_path: &Path, vm_id: Option<u64>) -> Result<VmStatsR
 
 /// Sends a datagram/stream message with `SCM_RIGHTS` file descriptors over a Unix socket.
 pub fn send_msg_with_fds(sock_fd: RawFd, payload: &[u8], fds: &[RawFd]) -> io::Result<()> {
+    send_some_with_fds(sock_fd, payload, fds).map(|_| ())
+}
+
+/// Sends as much of `payload` as the socket takes at once, with `fds` attached to it, and
+/// returns how many bytes it sent.
+fn send_some_with_fds(sock_fd: RawFd, payload: &[u8], fds: &[RawFd]) -> io::Result<usize> {
     if fds.len() > MAX_REGISTRATION_FDS {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -724,7 +766,7 @@ pub fn send_msg_with_fds(sock_fd: RawFd, payload: &[u8], fds: &[RawFd]) -> io::R
     if sent < 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(())
+    Ok(sent as usize)
 }
 
 /// Receives a message payload and any attached `SCM_RIGHTS` file descriptors from a Unix socket.
@@ -1188,6 +1230,42 @@ mod tests {
         let mut line = String::new();
         io::BufRead::read_line(&mut io::BufReader::new(&vmm), &mut line).unwrap();
         (serde_json::from_str(&line).unwrap(), snapshot, vmm)
+    }
+
+    /// `pylond` sends the engine doorbell with its reply (`spec/11-adaptive-engine.md` §3.5): a
+    /// VMM that receives it with `recvmsg` reaches the engine through it, and one that reads the
+    /// reply with `read`, as `register_with_session` does, gets the reply alone.
+    #[tokio::test]
+    async fn the_registration_reply_carries_the_engine_doorbell() {
+        let mut rig = build_test_vm(1, 1, 0, 1, 1);
+        rig.req.session = true;
+        let (vmm, daemon) = StdUnixStream::pair().unwrap();
+        let mut fds = vec![rig.shm_fd.as_raw_fd()];
+        fds.extend(rig.kick_fds.iter().map(AsRawFd::as_raw_fd));
+        fds.extend(rig.wake_fds.iter().map(AsRawFd::as_raw_fd));
+        let payload = serde_json::to_vec(&rig.req).unwrap();
+        send_msg_with_fds(vmm.as_raw_fd(), &payload, &fds).unwrap();
+        daemon.set_nonblocking(true).unwrap();
+        let daemon = UnixStream::from_std(daemon).unwrap();
+        let snapshot = Arc::new(VmSnapshot::from_pointee(Vec::new()));
+        handle_client_connection(daemon, Arc::clone(&snapshot), false)
+            .await
+            .unwrap();
+
+        let (reply, received) = recv_msg_with_fds(vmm.as_raw_fd()).unwrap();
+        let resp: VmRegistrationResponse =
+            serde_json::from_slice(reply.strip_suffix(b"\n").unwrap()).unwrap();
+        assert!(resp.accepted, "{resp:?}");
+        assert_eq!(received.len(), 1);
+        crate::write_eventfd(received[0].as_raw_fd()).unwrap();
+        let vm = snapshot.load()[0].clone();
+        let doorbell = vm.engine_doorbell().unwrap();
+        assert_eq!(crate::read_eventfd(doorbell.as_raw_fd()).unwrap(), 1);
+
+        // A VMM that reads the reply with `read` still registers.
+        let (resp, registered, _vmm) = register_with_session(&rig).await;
+        assert!(resp.accepted, "{resp:?}");
+        assert!(registered.load()[0].engine_doorbell().is_some());
     }
 
     /// A VMM that doesn't ask for a session (`v0.0.8`) gets today's reply, without
