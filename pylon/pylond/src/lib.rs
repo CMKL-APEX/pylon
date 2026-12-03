@@ -43,14 +43,17 @@ pub enum WakeReason {
     Fallback,
     /// A VMM rang its engine doorbell after publishing a vCPU state.
     Doorbell,
+    /// `scx_pylon` reported a vCPU that KVM woke.
+    Bpf,
 }
 
 impl WakeReason {
     /// Every reason, in the order of `EngineCounters::wakeups`.
-    pub const ALL: [WakeReason; 3] = [
+    pub const ALL: [WakeReason; 4] = [
         WakeReason::Deadline,
         WakeReason::Fallback,
         WakeReason::Doorbell,
+        WakeReason::Bpf,
     ];
 
     /// The reason's `reason` label in the metrics.
@@ -59,6 +62,7 @@ impl WakeReason {
             WakeReason::Deadline => "deadline",
             WakeReason::Fallback => "fallback",
             WakeReason::Doorbell => "doorbell",
+            WakeReason::Bpf => "bpf",
         }
     }
 }
