@@ -12,8 +12,8 @@ use core::hint::spin_loop;
 use std::array::from_fn;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
 use std::time::{Duration, Instant};
+use std::{env, thread};
 
 use log::{info, warn};
 use pylon_abi::clock::{architectural_counter_khz, read_counter};
@@ -23,8 +23,8 @@ use pylon_abi::{
 use scx_pylon::PcpuOwnerFlags;
 
 use crate::{
-    CoreState, Error, MAX_PCPUS, MAX_VM_SLOTS, PcpuOwnerTable, VM_SLOT_NONE, VmHandle, VmSnapshot,
-    VmVcpusTable, WriteWatch, pin_current_thread_to_core,
+    CoreState, ENGINE_ACTIONS, Error, MAX_PCPUS, MAX_VM_SLOTS, PcpuOwnerTable, VM_SLOT_NONE,
+    VmHandle, VmSnapshot, VmVcpusTable, WriteWatch, pin_current_thread_to_core,
 };
 
 /// Maximum number of concurrent VMs evaluated per stack-allocated sweep in Plane 2.
@@ -134,6 +134,110 @@ fn ns_to_cycles(nanos: u64, counter_khz: u64) -> u64 {
     u64::try_from(u128::from(nanos) * u128::from(counter_khz) / 1_000_000)
         .unwrap_or(u64::MAX)
         .max(1)
+}
+
+/// Measurement only: how often the engine's sweeps do something, and how long it could have
+/// slept. A sweep is active if it wrote or signalled anything or changed a core's state, and in
+/// flight if a revocation or a wake is pending after it. A quiet stretch is a run of sweeps that
+/// are neither; its length is the time from its first sweep to the next sweep that isn't quiet.
+/// Logs `ENGINE-STATS` every 10 s.
+struct EngineStats {
+    khz: u64,
+    window_start: u64,
+    sweeps: u64,
+    active: u64,
+    in_flight: u64,
+    poll_cycles: u64,
+    poll_max: u64,
+    quiet_start: u64,
+    stretches: u64,
+    /// Time in quiet stretches at least `QUIET_EDGES_US[i]` long, in counter ticks.
+    quiet_ge: [u64; QUIET_EDGES_US.len()],
+    /// Quiet stretches at least `QUIET_EDGES_US[i]` long.
+    quiet_ge_n: [u64; QUIET_EDGES_US.len()],
+}
+
+const QUIET_EDGES_US: [u64; 8] = [0, 10, 50, 100, 500, 1_000, 4_000, 10_000];
+
+impl EngineStats {
+    fn new(khz: u64) -> Self {
+        Self {
+            khz,
+            window_start: 0,
+            sweeps: 0,
+            active: 0,
+            in_flight: 0,
+            poll_cycles: 0,
+            poll_max: 0,
+            quiet_start: 0,
+            stretches: 0,
+            quiet_ge: [0; QUIET_EDGES_US.len()],
+            quiet_ge_n: [0; QUIET_EDGES_US.len()],
+        }
+    }
+
+    fn us(&self, ticks: u64) -> u64 {
+        ticks.saturating_mul(1000) / self.khz.max(1)
+    }
+
+    fn close_stretch(&mut self, now: u64) {
+        if self.quiet_start != 0 {
+            let len = now.saturating_sub(self.quiet_start);
+            let len_us = self.us(len);
+            for (i, &edge) in QUIET_EDGES_US.iter().enumerate() {
+                if len_us >= edge {
+                    self.quiet_ge[i] += len;
+                    self.quiet_ge_n[i] += 1;
+                }
+            }
+            self.stretches += 1;
+            self.quiet_start = 0;
+        }
+    }
+
+    fn record(&mut self, start: u64, end: u64, active: bool, in_flight: bool) {
+        if self.window_start == 0 {
+            self.window_start = start;
+        }
+        self.sweeps += 1;
+        let cost = end.saturating_sub(start);
+        self.poll_cycles += cost;
+        self.poll_max = self.poll_max.max(cost);
+        if active {
+            self.active += 1;
+        }
+        if in_flight {
+            self.in_flight += 1;
+        }
+        if active || in_flight {
+            self.close_stretch(start);
+        } else if self.quiet_start == 0 {
+            self.quiet_start = start;
+        }
+        let window = end.saturating_sub(self.window_start);
+        if self.us(window) >= 10_000_000 {
+            self.close_stretch(end);
+            let pct = |t: u64| t as f64 * 100.0 / window as f64;
+            let ge: Vec<String> = QUIET_EDGES_US
+                .iter()
+                .enumerate()
+                .map(|(i, e)| format!("{e}:{:.2}%/{}", pct(self.quiet_ge[i]), self.quiet_ge_n[i]))
+                .collect();
+            info!(
+                "ENGINE-STATS window_us={} sweeps={} active={} in_flight={} poll_ns_avg={} \
+                 poll_ns_max={} stretches={} quiet_ge_us={}",
+                self.us(window),
+                self.sweeps,
+                self.active,
+                self.in_flight,
+                self.us(self.poll_cycles * 1000 / self.sweeps.max(1)),
+                self.us(self.poll_max * 1000),
+                self.stretches,
+                ge.join(",")
+            );
+            *self = Self::new(self.khz);
+        }
+    }
 }
 
 /// Detects whether this CPU can wait until a counter value: `WAITPKG` (`tpause`, CPUID.07H:0H.ECX
@@ -564,15 +668,29 @@ impl MatrixEngine {
         if let Some(watch) = &self.write_watch {
             watch.bind_current_thread();
         }
-        let sweep_cycles = ns_to_cycles(SWEEP_INTERVAL_NS, self.host_tsc_khz);
+        // Measurement only: PYLON_SWEEP_NS overrides the sweep interval.
+        let sweep_ns = env::var("PYLON_SWEEP_NS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(SWEEP_INTERVAL_NS);
+        let sweep_cycles = ns_to_cycles(sweep_ns, self.host_tsc_khz);
         info!(
-            "Plane 2 (Matrix Engine) started (cpu={}, timed_wait={}, sweep={sweep_cycles} ticks)",
+            "Plane 2 (Matrix Engine) started (cpu={}, timed_wait={}, sweep={sweep_cycles} ticks, \
+             {sweep_ns} ns)",
             self.engine_cpu, self.has_timed_wait
         );
+        let mut stats = EngineStats::new(self.host_tsc_khz);
 
         while !stop.load(Ordering::Relaxed) {
             let now_tsc = read_tsc();
+            let actions0 = ENGINE_ACTIONS.load(Ordering::Relaxed);
+            let states0 = self.core_states;
             self.poll_once(now_tsc);
+            let end_tsc = read_tsc();
+            let active =
+                ENGINE_ACTIONS.load(Ordering::Relaxed) != actions0 || states0 != self.core_states;
+            let in_flight = self.in_flight();
+            stats.record(now_tsc, end_tsc, active, in_flight);
             pause_cycles(now_tsc, sweep_cycles, self.has_timed_wait);
         }
         if owns_cpu {
@@ -807,6 +925,15 @@ impl MatrixEngine {
             }
             pcpu += 1;
         }
+    }
+
+    /// Measurement only: whether a revocation or a wake is pending.
+    fn in_flight(&self) -> bool {
+        (0..MAX_PCPUS).any(|p| {
+            self.managed_pcpus[p]
+                && (matches!(self.core_states[p], CoreState::Revoking { .. })
+                    || self.wake_pending_tsc[p] != 0)
+        })
     }
 
     /// Executes one full 3-phase arbitration sweep at timestamp `now_tsc`.

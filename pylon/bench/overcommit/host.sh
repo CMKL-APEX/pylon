@@ -104,7 +104,7 @@ fi
 if [ "$SYSTEM" = pylon ]; then
     # The logs belong to the user, so the redirects are meant to run without sudo.
     # shellcheck disable=SC2086,SC2024 # PYLOND_ARGS is a list of options
-    sudo env RUST_LOG=info "$D/pylond" --socket "$D/pylond.sock" --cores "$CPUS" ${PYLOND_ARGS:-} \
+    sudo env RUST_LOG=info PYLON_SWEEP_NS="${PYLON_SWEEP_NS:-333}" "$D/pylond" --socket "$D/pylond.sock" --cores "$CPUS" ${PYLOND_ARGS:-} \
         >pylond.log 2>&1 &
     # Known before the check below, so that cleanup stops pylond on an abort too.
     for _ in $(seq 10); do
@@ -162,6 +162,7 @@ t1=$(date +%s%N)
 c1=()
 for p in "${VM_PIDS[@]}" $PYLOND_PID; do c1+=("$(cpu_ns "$p")"); done
 cpus() { awk -v a="$1" -v b="$2" -v t=$((t1 - t0)) 'BEGIN {printf "%.2f", (b - a) / t}'; }
+[ -n "$PYLOND_PID" ] && curl -s "127.0.0.1:${METRICS_PORT:-9187}/metrics" >metrics.txt
 result "cpu_vm1=$(cpus "${c0[0]}" "${c1[0]}") cpu_vm2=$(cpus "${c0[1]}" "${c1[1]}")" \
     "${PYLOND_PID:+cpu_pylond=$(cpus "${c0[2]}" "${c1[2]}")}"
 

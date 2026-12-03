@@ -33,6 +33,14 @@ pub const DEFAULT_SOCKET_PATH: &str = "/run/pylon/pylond.sock";
 /// Maximum number of physical CPUs tracked in the `scx_pylon` BPF map.
 pub const MAX_PCPUS: usize = 256;
 
+/// Measurement only: counts the engine's writes and signals (`ENGINE-STATS`).
+pub static ENGINE_ACTIONS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn count_action() {
+    ENGINE_ACTIONS.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Errors returned by `pylond` operations.
 #[derive(Debug, Error)]
 pub enum Error {
@@ -192,6 +200,7 @@ impl PcpuOwnerTable {
     /// Does nothing without `scx_pylon`.
     #[inline]
     pub fn kick(&self, pcpu_id: usize) -> io::Result<()> {
+        count_action();
         match &self.kick {
             Some(kick) => kick.kick(pcpu_id as u32),
             None => Ok(()),
@@ -201,6 +210,7 @@ impl PcpuOwnerTable {
     /// Writes `target_tid` and `flags` for `pcpu_id` without any syscalls.
     #[inline]
     pub fn write_owner(&self, pcpu_id: usize, target_tid: u32, flags: u32) {
+        count_action();
         let entry = self.storage.entry(pcpu_id);
         entry.flags.store(flags, Ordering::Relaxed);
         entry.target_tid.store(target_tid, Ordering::Release);
@@ -916,6 +926,7 @@ impl VmHandle {
     /// (`spec/06-guest-kick-path.md` §4.4). Returns `Ok(false)` without sending when the VMM gave
     /// no signal, its PID is unknown, the vCPU's thread ID isn't known yet, or the VMM has exited.
     pub fn signal_vcpu(&self, vcpu_idx: usize) -> Result<bool, Error> {
+        count_action();
         let slot = self
             .host_page()
             .vcpus
@@ -1051,6 +1062,7 @@ impl VmHandle {
     /// Sets the core assigned to, or reserved for, `vcpu_idx`, and the guest's copy.
     #[inline]
     pub fn set_assigned_pcpu(&self, vcpu_idx: usize, pcpu: u8) {
+        count_action();
         self.host_page().vcpus[vcpu_idx]
             .assigned_pcpu
             .store(pcpu, Ordering::Release);
@@ -1064,6 +1076,7 @@ impl VmHandle {
     /// learns of the request.
     #[inline]
     pub fn request_park(&self, vcpu_idx: usize, deadline_tsc: u64) {
+        count_action();
         let host = &self.host_page().vcpus[vcpu_idx];
         host.revoke_deadline_tsc
             .store(deadline_tsc, Ordering::Relaxed);
@@ -1101,6 +1114,7 @@ impl VmHandle {
     /// Signals the KVM `irqfd` for `vcpu_idx` to inject an immediate revocation IPI.
     #[inline]
     pub fn kick_revoke_irqfd(&self, vcpu_idx: usize) -> Result<(), Error> {
+        count_action();
         if self.is_faulty() {
             return Ok(());
         }
