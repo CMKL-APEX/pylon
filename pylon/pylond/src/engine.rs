@@ -22,9 +22,10 @@ use pylon_abi::{
 };
 use scx_pylon::PcpuOwnerFlags;
 
+use crate::wait::{self, EngineSleeper, ResumeLatencyLimit};
 use crate::{
     CoreState, EngineCounters, Error, MAX_PCPUS, MAX_VM_SLOTS, PcpuOwnerTable, VM_SLOT_NONE,
-    VmHandle, VmSnapshot, VmVcpusTable, WriteWatch, pin_current_thread_to_core,
+    VmHandle, VmSnapshot, VmVcpusTable, WakeReason, WriteWatch, pin_current_thread_to_core,
 };
 
 /// Maximum number of concurrent VMs evaluated per stack-allocated sweep in Plane 2.
@@ -96,6 +97,56 @@ pub const SHARE_ROTATION_US: u64 = 10_000;
 /// Delay between polling sweeps in nanoseconds (~1000 cycles on a 3 GHz core). The engine turns it
 /// into counter ticks with the host rate, so it doesn't depend on the counter's frequency.
 pub const SWEEP_INTERVAL_NS: u64 = 333;
+
+/// Default for `--engine-fallback-us`: the longest the adaptive engine sleeps after a sweep
+/// (spec 11 §3.4).
+pub const DEFAULT_FALLBACK_US: u64 = 50;
+
+/// Default for `--engine-spin-us`: the adaptive engine doesn't sleep for less (spec 11 §3.2).
+pub const DEFAULT_SPIN_US: u64 = 20;
+
+/// Default for `--engine-resume-latency-us`: the adaptive engine's CPU's idle exit latency
+/// limit (spec 11 §3.9).
+pub const DEFAULT_RESUME_LATENCY_US: u64 = 10;
+
+/// How the engine waits between sweeps (`spec/11-adaptive-engine.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineMode {
+    /// Sweep every `SWEEP_INTERVAL_NS`, always.
+    Poll,
+    /// Sweep while a handoff is in flight; otherwise sleep until the next deadline, or for at
+    /// most `fallback_us` after the last sweep. Never sleep for less than `spin_us`. Limit the
+    /// CPU's resume latency to `resume_latency_us` while running, unless it is 0.
+    Adaptive {
+        fallback_us: u64,
+        spin_us: u64,
+        resume_latency_us: u64,
+    },
+}
+
+/// What the adaptive engine needs while it runs (`MatrixEngine::start_adaptive`).
+struct Adaptive {
+    sleeper: EngineSleeper,
+    fallback_cycles: u64,
+    spin_cycles: u64,
+    /// Restores the CPU's resume latency limit when the engine stops.
+    _resume_limit: Option<ResumeLatencyLimit>,
+}
+
+/// Converts `cycles` counter ticks at `counter_khz` to nanoseconds.
+fn cycles_to_ns(cycles: u64, counter_khz: u64) -> u64 {
+    u64::try_from(u128::from(cycles) * 1_000_000 / u128::from(counter_khz.max(1)))
+        .unwrap_or(u64::MAX)
+}
+
+/// What the adaptive engine does after a sweep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Wait {
+    /// Sweep again after `SWEEP_INTERVAL_NS`.
+    Sweep,
+    /// Sleep until `until_tsc`.
+    Sleep { until_tsc: u64, reason: WakeReason },
+}
 
 /// Default CPU the polling engine pins itself to.
 pub const DEFAULT_ENGINE_CPU: usize = 1;
@@ -410,6 +461,8 @@ pub struct MatrixEngine {
     next_deadline_tsc: u64,
     /// Counters the metrics exporter reads.
     counters: Arc<EngineCounters>,
+    /// How the engine waits between sweeps.
+    mode: EngineMode,
     /// Bounds the engine's writes to VMs' `eventfd`s, if set.
     write_watch: Option<Arc<WriteWatch>>,
 }
@@ -458,6 +511,7 @@ impl MatrixEngine {
             last_poll_tsc: 0,
             next_deadline_tsc: u64::MAX,
             counters: Arc::new(EngineCounters::default()),
+            mode: EngineMode::Poll,
             write_watch: None,
             host_tsc_khz: default_counter_khz(),
             has_timed_wait,
@@ -500,6 +554,38 @@ impl MatrixEngine {
     pub fn with_vm_vcpus(mut self, table: Arc<VmVcpusTable>) -> Self {
         self.vm_vcpus = table;
         self
+    }
+
+    /// Sets how the engine waits between sweeps.
+    pub fn set_mode(&mut self, mode: EngineMode) {
+        self.mode = mode;
+    }
+
+    /// What the adaptive engine does after a sweep that started at `sweep_tsc` and ended at
+    /// `end_tsc`: sweep again while a handoff is in flight or the next wake-up is less than
+    /// `spin_cycles` away, otherwise sleep until the next deadline or, at the latest, until
+    /// `fallback_cycles` after the sweep.
+    pub(crate) fn plan_wait(
+        &self,
+        sweep_tsc: u64,
+        end_tsc: u64,
+        fallback_cycles: u64,
+        spin_cycles: u64,
+    ) -> Wait {
+        if self.in_flight() {
+            return Wait::Sweep;
+        }
+        let fallback_tsc = sweep_tsc.saturating_add(fallback_cycles);
+        let (until_tsc, reason) = if self.next_deadline_tsc < fallback_tsc {
+            (self.next_deadline_tsc, WakeReason::Deadline)
+        } else {
+            (fallback_tsc, WakeReason::Fallback)
+        };
+        if until_tsc <= end_tsc.saturating_add(spin_cycles) {
+            Wait::Sweep
+        } else {
+            Wait::Sleep { until_tsc, reason }
+        }
     }
 
     /// Publishes the engine's counters in `counters`, for the metrics exporter.
@@ -617,6 +703,7 @@ impl MatrixEngine {
             self.engine_cpu, self.has_timed_wait
         );
 
+        let adaptive = self.start_adaptive();
         let publish_cycles = self.host_tsc_khz.max(1);
         let mut busy_cycles = 0u64;
         let mut sweeps = 0u64;
@@ -632,13 +719,86 @@ impl MatrixEngine {
                 self.counters.add(busy_cycles, sweeps, self.host_tsc_khz);
                 (busy_cycles, sweeps, published_tsc) = (0, 0, end_tsc);
             }
-            pause_cycles(now_tsc, sweep_cycles, self.has_timed_wait);
+            let wait = match &adaptive {
+                Some(adaptive) => self.plan_wait(
+                    now_tsc,
+                    end_tsc,
+                    adaptive.fallback_cycles,
+                    adaptive.spin_cycles,
+                ),
+                None => Wait::Sweep,
+            };
+            match (wait, &adaptive) {
+                (Wait::Sleep { until_tsc, reason }, Some(adaptive)) => {
+                    let khz = self.host_tsc_khz;
+                    adaptive
+                        .sleeper
+                        .sleep(cycles_to_ns(until_tsc.saturating_sub(end_tsc), khz));
+                    let woke_tsc = read_tsc();
+                    self.counters.record_sleep(
+                        cycles_to_ns(woke_tsc.saturating_sub(end_tsc), khz),
+                        reason,
+                        cycles_to_ns(woke_tsc.saturating_sub(until_tsc), khz) / 1000,
+                    );
+                }
+                _ => pause_cycles(now_tsc, sweep_cycles, self.has_timed_wait),
+            }
         }
         self.counters.add(busy_cycles, sweeps, self.host_tsc_khz);
         if owns_cpu {
             self.pcpu_owners.write_owner(self.engine_cpu, 0, 0);
         }
         Ok(())
+    }
+
+    /// Prepares the adaptive mode on the engine thread, if it is set: the sleeper, the CPU's
+    /// resume latency limit, `SCHED_FIFO` and the timer slack (spec 11 §3.9). Without a sleeper
+    /// the engine polls; the other settings only make wake-ups slower if they fail.
+    fn start_adaptive(&self) -> Option<Adaptive> {
+        let EngineMode::Adaptive {
+            fallback_us,
+            spin_us,
+            resume_latency_us,
+        } = self.mode
+        else {
+            return None;
+        };
+        let sleeper = match EngineSleeper::new() {
+            Ok(sleeper) => sleeper,
+            Err(err) => {
+                warn!("Plane 2 can't sleep ({err}); it polls instead");
+                return None;
+            }
+        };
+        let resume_limit = if resume_latency_us > 0 {
+            ResumeLatencyLimit::set(self.engine_cpu, resume_latency_us)
+                .inspect_err(|err| {
+                    warn!(
+                        "Plane 2 could not limit CPU {}'s resume latency: {err}",
+                        self.engine_cpu
+                    );
+                })
+                .ok()
+        } else {
+            None
+        };
+        if let Err(err) = wait::set_realtime() {
+            warn!("Plane 2 could not run at SCHED_FIFO: {err}");
+        }
+        if let Err(err) = wait::set_min_timer_slack() {
+            warn!("Plane 2 could not set its timer slack: {err}");
+        }
+        info!(
+            "Plane 2 is adaptive: it sleeps when nothing is in flight, for at least {spin_us} us \
+             and at most {fallback_us} us after a sweep"
+        );
+        let khz = self.host_tsc_khz;
+        Some(Adaptive {
+            sleeper,
+            fallback_cycles: Self::us_to_cycles(fallback_us, khz),
+            spin_cycles: Self::us_to_cycles(spin_us, khz),
+            _resume_limit: resume_limit,
+        })
     }
 
     /// Selects a parked vCPU (`VCPU_STATE_PARKED`) for `vm`, checking `stranded_work_bitmap`
@@ -1920,6 +2080,45 @@ mod tests {
 
     fn assigned(vm_id: u64) -> CoreState {
         CoreState::Assigned { vm_id, vcpu: 0 }
+    }
+
+    /// The adaptive engine sleeps until the next deadline or the fallback, whichever is first,
+    /// and sweeps instead while a handoff is in flight or the wake-up is within `spin`.
+    #[test]
+    fn plan_wait_sleeps_until_the_earlier_of_deadline_and_fallback() {
+        let mut engine = engine_with_cores(&[2]);
+        let (fallback, spin) = (150_000, 60_000);
+        assert_eq!(
+            engine.plan_wait(1_000, 4_000, fallback, spin),
+            Wait::Sleep {
+                until_tsc: 151_000,
+                reason: WakeReason::Fallback
+            }
+        );
+        engine.next_deadline_tsc = 100_000;
+        assert_eq!(
+            engine.plan_wait(1_000, 4_000, fallback, spin),
+            Wait::Sleep {
+                until_tsc: 100_000,
+                reason: WakeReason::Deadline
+            }
+        );
+        // Within `spin` of the end of the sweep: not worth a sleep.
+        engine.next_deadline_tsc = 64_000;
+        assert_eq!(engine.plan_wait(1_000, 4_000, fallback, spin), Wait::Sweep);
+        // A handoff in flight: sweep, whatever the deadline.
+        engine.next_deadline_tsc = u64::MAX;
+        engine.set_core_state(
+            2,
+            CoreState::Revoking {
+                donor_vm_id: 1,
+                donor_vcpu: 0,
+                recipient_vm_id: 2,
+                recipient_vcpu: 0,
+                deadline_tsc: 30_000,
+            },
+        );
+        assert_eq!(engine.plan_wait(1_000, 4_000, fallback, spin), Wait::Sweep);
     }
 
     #[test]
