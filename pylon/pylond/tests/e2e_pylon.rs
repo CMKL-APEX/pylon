@@ -33,8 +33,8 @@ use pylond::engine::{
     FORCE_HANDOFF_US, MatrixEngine, REVOKE_GRACE_PERIOD_US, default_counter_khz, read_tsc,
 };
 use pylond::{
-    CoreState, PcpuOwnerTable, VmPolicyUpdateRequest, VmRegistrationRequest, VmSnapshot,
-    create_eventfd, create_shared_memory_file, read_eventfd, write_eventfd,
+    CoreState, EngineCounters, PcpuOwnerTable, VmPolicyUpdateRequest, VmRegistrationRequest,
+    VmSnapshot, create_eventfd, create_shared_memory_file, read_eventfd, write_eventfd,
 };
 use scx_pylon::{PCPU_OWNER_MAP_BYTES, PcpuOwnerMap, ScxPylonUserspace};
 use tokio::runtime::Builder;
@@ -992,7 +992,12 @@ fn test_e2e_prometheus_metrics_http_export() {
     let prom_addr = metrics_addr.clone();
 
     let control_thread = thread::spawn(move || {
-        let prom_fut = run_prometheus_server(prom_addr, metrics_snapshot, metrics_shutdown);
+        let prom_fut = run_prometheus_server(
+            prom_addr,
+            metrics_snapshot,
+            Arc::new(EngineCounters::default()),
+            metrics_shutdown,
+        );
         let control_fut = control_plane.run(shutdown_rx);
         rt.block_on(async move {
             let (control_res, _) = tokio::join!(control_fut, prom_fut);

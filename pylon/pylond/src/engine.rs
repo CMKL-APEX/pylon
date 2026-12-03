@@ -23,8 +23,8 @@ use pylon_abi::{
 use scx_pylon::PcpuOwnerFlags;
 
 use crate::{
-    CoreState, Error, MAX_PCPUS, MAX_VM_SLOTS, PcpuOwnerTable, VM_SLOT_NONE, VmHandle, VmSnapshot,
-    VmVcpusTable, WriteWatch, pin_current_thread_to_core,
+    CoreState, EngineCounters, Error, MAX_PCPUS, MAX_VM_SLOTS, PcpuOwnerTable, VM_SLOT_NONE,
+    VmHandle, VmSnapshot, VmVcpusTable, WriteWatch, pin_current_thread_to_core,
 };
 
 /// Maximum number of concurrent VMs evaluated per stack-allocated sweep in Plane 2.
@@ -405,6 +405,11 @@ pub struct MatrixEngine {
     woken: Box<[WokenTrack; MAX_VM_SLOTS]>,
     /// When the previous sweep ran (0 before the first).
     last_poll_tsc: u64,
+    /// Earliest time after the last sweep at which a sweep may act with no input changed
+    /// (spec 11 §3.3); `u64::MAX` if none.
+    next_deadline_tsc: u64,
+    /// Counters the metrics exporter reads.
+    counters: Arc<EngineCounters>,
     /// Bounds the engine's writes to VMs' `eventfd`s, if set.
     write_watch: Option<Arc<WriteWatch>>,
 }
@@ -451,6 +456,8 @@ impl MatrixEngine {
             parked_slots: 0,
             woken: Box::new([WokenTrack::EMPTY; MAX_VM_SLOTS]),
             last_poll_tsc: 0,
+            next_deadline_tsc: u64::MAX,
+            counters: Arc::new(EngineCounters::default()),
             write_watch: None,
             host_tsc_khz: default_counter_khz(),
             has_timed_wait,
@@ -493,6 +500,46 @@ impl MatrixEngine {
     pub fn with_vm_vcpus(mut self, table: Arc<VmVcpusTable>) -> Self {
         self.vm_vcpus = table;
         self
+    }
+
+    /// Publishes the engine's counters in `counters`, for the metrics exporter.
+    #[must_use]
+    pub fn with_counters(mut self, counters: Arc<EngineCounters>) -> Self {
+        self.counters = counters;
+        self
+    }
+
+    /// The earliest time after the last sweep at which a sweep may act with no input changed:
+    /// a revocation's deadline, a re-signal, a timer of a VM with no core, the end of a hold.
+    /// `u64::MAX` if there is none. Inputs other VMs, the VMM or `scx_pylon` change aren't
+    /// deadlines (spec 11 §3.1).
+    #[inline]
+    pub fn next_deadline_tsc(&self) -> u64 {
+        self.next_deadline_tsc
+    }
+
+    /// Whether a handoff is in flight after the last sweep: a core being revoked, an assigned
+    /// vCPU not yet seen running, or a donor still being signalled after its core moved on. The
+    /// engine sweeps without pause while this holds (spec 11 §3.2).
+    pub fn in_flight(&self) -> bool {
+        (0..MAX_PCPUS).any(|pcpu| {
+            self.managed_pcpus[pcpu]
+                && (matches!(self.core_states[pcpu], CoreState::Revoking { .. })
+                    || self.wake_pending_tsc[pcpu] != 0
+                    || self.wake_signalled_tsc[pcpu] != 0)
+        }) || self
+            .orphan_signalled_tsc
+            .iter()
+            .any(|vm| vm.iter().any(|&tsc| tsc != 0))
+    }
+
+    /// Notes `tsc` as a time at which a later sweep may act with no input changed. Only a time
+    /// still ahead counts: one already passed was acted on, or waits on an input.
+    #[inline]
+    fn note_deadline(&mut self, tsc: u64, now_tsc: u64) {
+        if tsc > now_tsc && tsc < self.next_deadline_tsc {
+            self.next_deadline_tsc = tsc;
+        }
     }
 
     /// Writes to VMs' `eventfd`s under `watch`, which `run` binds to the engine thread.
@@ -570,11 +617,24 @@ impl MatrixEngine {
             self.engine_cpu, self.has_timed_wait
         );
 
+        let publish_cycles = self.host_tsc_khz.max(1);
+        let mut busy_cycles = 0u64;
+        let mut sweeps = 0u64;
+        let mut published_tsc = read_tsc();
         while !stop.load(Ordering::Relaxed) {
             let now_tsc = read_tsc();
             self.poll_once(now_tsc);
+            let end_tsc = read_tsc();
+            busy_cycles += end_tsc.saturating_sub(now_tsc);
+            sweeps += 1;
+            // Once a millisecond, so the exporter's reads don't pull the line away every sweep.
+            if end_tsc.saturating_sub(published_tsc) >= publish_cycles {
+                self.counters.add(busy_cycles, sweeps, self.host_tsc_khz);
+                (busy_cycles, sweeps, published_tsc) = (0, 0, end_tsc);
+            }
             pause_cycles(now_tsc, sweep_cycles, self.has_timed_wait);
         }
+        self.counters.add(busy_cycles, sweeps, self.host_tsc_khz);
         if owns_cpu {
             self.pcpu_owners.write_owner(self.engine_cpu, 0, 0);
         }
@@ -646,6 +706,17 @@ impl MatrixEngine {
             .any(|host| Self::is_unassigned_parked(host) && Self::park_timer_due(host, now_tsc))
     }
 
+    /// The earliest park timer of `vm`'s unassigned parked vCPUs still ahead of `now_tsc`.
+    fn next_park_timer(vm: &VmHandle, now_tsc: u64) -> Option<u64> {
+        let num_vcpus = (vm.num_vcpus() as usize).min(MAX_VCPUS);
+        vm.host_page().vcpus[..num_vcpus]
+            .iter()
+            .filter(|host| Self::is_unassigned_parked(host))
+            .map(|host| host.park_timer_deadline_tsc.load(Ordering::Relaxed))
+            .filter(|&deadline| deadline > now_tsc)
+            .min()
+    }
+
     /// A vCPU of `vm` that runs without a core: one the VMM started running
     /// (`initial_active_vcpus`, or every vCPU after `pylond` restarts) and that no revocation or
     /// boot park is taking off its CPU. Its thread runs on CPUs `pylond` doesn't manage, outside
@@ -694,11 +765,17 @@ impl MatrixEngine {
         now_tsc: u64,
         tsc_khz: u64,
     ) -> bool {
+        now_tsc >= Self::resignal_at(min_us, first_tsc, last_tsc, tsc_khz)
+    }
+
+    /// When a signal first sent at `first_tsc` and last at `last_tsc` is due again
+    /// (`resignal_due_from`).
+    fn resignal_at(min_us: u64, first_tsc: u64, last_tsc: u64, tsc_khz: u64) -> u64 {
         let interval = last_tsc.saturating_sub(first_tsc).clamp(
             Self::us_to_cycles(min_us, tsc_khz),
             Self::us_to_cycles(REVOKE_RESIGNAL_MAX_US.max(min_us), tsc_khz),
         );
-        now_tsc >= last_tsc.saturating_add(interval)
+        last_tsc.saturating_add(interval)
     }
 
     /// Whether `slot`'s thread has left `KVM_RUN` since a signal sent when its `kvm_run_seq` was
@@ -816,6 +893,7 @@ impl MatrixEngine {
         let vms_guard = self.vm_snapshot.load();
         let vms: &[VmHandle] = vms_guard.as_slice();
         let vm_count = vms.len().min(MAX_TRACKED_VMS);
+        self.next_deadline_tsc = u64::MAX;
         // =====================================================================
         // Phase 0: Reclaim Idled Cores & Meter Core-Microsecond Residency
         // =====================================================================
@@ -958,6 +1036,12 @@ impl MatrixEngine {
                 let timer_expired = !vm.wake_by_signal()
                     && ((next_timer_tsc != 0 && now_tsc >= next_timer_tsc)
                         || Self::any_park_timer_due(vm, now_tsc));
+                if !vm.wake_by_signal() {
+                    self.note_deadline(next_timer_tsc, now_tsc);
+                    if let Some(deadline) = Self::next_park_timer(vm, now_tsc) {
+                        self.note_deadline(deadline, now_tsc);
+                    }
+                }
                 let rx_cons = page.telemetry.rx_ring_cons_idx.load(Ordering::Relaxed);
                 let rx_pending = vm.host_rx_doorbell() > rx_cons;
                 // With no core, a woken vCPU runs on CPUs other VMs may own. A short wake (a
@@ -1116,6 +1200,24 @@ impl MatrixEngine {
                         false
                     };
 
+                    if !hand_over {
+                        if now_tsc < deadline_tsc {
+                            self.note_deadline(deadline_tsc, now_tsc);
+                        } else {
+                            let first = self.revoke_first_signal_tsc[pcpu];
+                            let resignal = Self::resignal_at(
+                                REVOKE_RESIGNAL_US,
+                                first,
+                                self.revoke_signalled_tsc[pcpu],
+                                tsc_khz,
+                            );
+                            self.note_deadline(resignal, now_tsc);
+                            let force = first
+                                .saturating_add(Self::us_to_cycles(self.force_handoff_us, tsc_khz));
+                            self.note_deadline(force, now_tsc);
+                        }
+                    }
+
                     if hand_over {
                         donor.set_assigned_pcpu(donor_vcpu as usize, PCPU_UNASSIGNED);
                         self.assign_pcpu(pcpu, recipient, recipient_vcpu, now_tsc);
@@ -1161,12 +1263,12 @@ impl MatrixEngine {
                 let deadline = slot.revoke_deadline_tsc.load(Ordering::Relaxed);
                 // A donor still being revoked keeps its `assigned_pcpu` until the handover, and
                 // boot parks (`park_on_boot`) are the control plane's to signal.
-                let orphaned = slot.revoke_requested.load(Ordering::Acquire) == 1
+                let pending = slot.revoke_requested.load(Ordering::Acquire) == 1
                     && slot.assigned_pcpu.load(Ordering::Acquire) == PCPU_UNASSIGNED
                     && slot.park_on_boot.load(Ordering::Acquire) == 0
                     && slot.state.load(Ordering::Acquire) != VCPU_STATE_PARKED
-                    && deadline != 0
-                    && now_tsc >= deadline;
+                    && deadline != 0;
+                let orphaned = pending && now_tsc >= deadline;
                 let last = &mut self.orphan_signalled_tsc[i][vcpu];
                 let last_seq = &mut self.orphan_signalled_seq[i][vcpu];
                 if !orphaned {
@@ -1179,6 +1281,14 @@ impl MatrixEngine {
                     let _ = vm.signal_vcpu(vcpu);
                     *last = now_tsc;
                 }
+                let next = if orphaned {
+                    Self::resignal_at(REVOKE_RESIGNAL_US, deadline, *last, tsc_khz)
+                } else if pending {
+                    deadline
+                } else {
+                    u64::MAX
+                };
+                self.note_deadline(next, now_tsc);
                 vcpu += 1;
             }
             i += 1;
@@ -1220,6 +1330,15 @@ impl MatrixEngine {
                         self.wake_first_signal_tsc[pcpu] = now_tsc;
                     }
                     self.wake_signalled_tsc[pcpu] = now_tsc;
+                }
+                if unwoken && self.wake_signalled_tsc[pcpu] != 0 {
+                    let resignal = Self::resignal_at(
+                        WAKE_RESIGNAL_US,
+                        self.wake_first_signal_tsc[pcpu],
+                        self.wake_signalled_tsc[pcpu],
+                        self.host_tsc_khz,
+                    );
+                    self.note_deadline(resignal, now_tsc);
                 }
             }
             if !unwoken {
@@ -1281,6 +1400,7 @@ impl MatrixEngine {
         }
 
         let mut eval = WokenEval::default();
+        let mut long_at = u64::MAX;
         let mut bits = mask;
         while bits != 0 {
             let vcpu = bits.trailing_zeros() as usize;
@@ -1290,12 +1410,15 @@ impl MatrixEngine {
             let woken_for = now_tsc.saturating_sub(track.since_tsc[vcpu]);
             if woken_for >= demand_cycles {
                 eval.long += 1;
+            } else {
+                long_at = long_at.min(track.since_tsc[vcpu].saturating_add(demand_cycles));
             }
             eval.longest_cycles = eval.longest_cycles.max(woken_for);
             eval.now += 1;
             bits &= bits - 1;
         }
         track.mask = mask;
+        self.note_deadline(long_at, now_tsc);
         eval
     }
 
@@ -1415,8 +1538,19 @@ impl MatrixEngine {
                 }
 
                 // 2. Preemption Path: Select an over-allocated or lower-urgency donor core.
-                let below_floor_allowed = recipient_eval.zero_core_wakeup
-                    && Self::floor_preempt_ready(recipient_vm, now_tsc, self.host_tsc_khz);
+                let floor_ready =
+                    Self::floor_preempt_ready(recipient_vm, now_tsc, self.host_tsc_khz);
+                if recipient_eval.zero_core_wakeup && !floor_ready {
+                    let ready_at =
+                        recipient_vm
+                            .floor_preempt_tsc()
+                            .saturating_add(Self::us_to_cycles(
+                                FLOOR_PREEMPT_INTERVAL_US,
+                                self.host_tsc_khz,
+                            ));
+                    self.note_deadline(ready_at, now_tsc);
+                }
+                let below_floor_allowed = recipient_eval.zero_core_wakeup && floor_ready;
                 let Some(DonorPick {
                     pcpu: donor_pcpu,
                     eval_idx: donor_eval_idx,
@@ -1468,6 +1602,8 @@ impl MatrixEngine {
                     recipient_vcpu,
                     deadline_tsc,
                 };
+                // Phase 2 ran before this revocation existed.
+                self.note_deadline(deadline_tsc, now_tsc);
                 self.revoke_requested_tsc[donor_pcpu] = now_tsc;
                 self.revoke_signalled_tsc[donor_pcpu] = 0;
                 self.revoke_first_signal_tsc[donor_pcpu] = 0;
@@ -1495,7 +1631,7 @@ impl MatrixEngine {
 
     /// How many cores `vm` has or is getting for a vCPU that was woken when it was picked, while
     /// the guest agent hasn't reported since and `WOKEN_GRANT_HOLD_US` hasn't passed.
-    fn count_woken_grants(&self, vm: &VmHandle, now_tsc: u64) -> u32 {
+    fn count_woken_grants(&mut self, vm: &VmHandle, now_tsc: u64) -> u32 {
         let vm_id = vm.vm_id();
         let heartbeat = vm
             .shared_page()
@@ -1504,6 +1640,7 @@ impl MatrixEngine {
             .load(Ordering::Acquire);
         let hold = Self::us_to_cycles(WOKEN_GRANT_HOLD_US, self.host_tsc_khz);
         let mut count = 0u32;
+        let mut expires = u64::MAX;
         let mut pcpu = 0usize;
         while pcpu < MAX_PCPUS {
             let granted = self.woken_grant_tsc[pcpu];
@@ -1521,10 +1658,12 @@ impl MatrixEngine {
                 };
                 if owner == Some(vm_id) {
                     count += 1;
+                    expires = expires.min(granted.saturating_add(hold));
                 }
             }
             pcpu += 1;
         }
+        self.note_deadline(expires, now_tsc);
         count
     }
 
@@ -1628,7 +1767,7 @@ impl MatrixEngine {
     /// `in_critical_section == 0`. A donor at its `min_cores` is eligible only if
     /// `below_floor_allowed`.
     fn select_donor_pcpu(
-        &self,
+        &mut self,
         vms: &[VmHandle],
         vm_count: usize,
         recipient: VmDemandEval,
@@ -1672,6 +1811,9 @@ impl MatrixEngine {
                 let donor_vm = &vms[donor_eval.vm_idx];
                 let share_gain = donor_vm.share_gain_tsc();
                 let donor_held = share_gain != 0 && now_tsc.saturating_sub(share_gain) < share_hold;
+                if donor_held {
+                    self.note_deadline(share_gain.saturating_add(share_hold), now_tsc);
+                }
                 let shareable = within_share && !donor_held;
                 let lower_urgency = donor_eval.urgency < recipient.urgency && shareable;
                 let above_min = donor_eval.assigned_cores > donor_eval.min_cores;
@@ -1681,9 +1823,11 @@ impl MatrixEngine {
                 // one that wants none, as soon as one of its vCPUs wakes: only a core it has held
                 // for `SPARE_CORE_TENURE_US` counts as spare.
                 let eligible = if recipient.spare_only {
-                    above_min
-                        && donor_eval.desired_cores == 0
-                        && now_tsc.saturating_sub(self.assigned_tsc[pcpu]) >= spare_tenure
+                    let tenure_at = self.assigned_tsc[pcpu].saturating_add(spare_tenure);
+                    if above_min && donor_eval.desired_cores == 0 {
+                        self.note_deadline(tenure_at, now_tsc);
+                    }
+                    above_min && donor_eval.desired_cores == 0 && now_tsc >= tenure_at
                 } else {
                     (above_min && (over_desired || over_fair_share || shareable))
                         || (recipient.zero_core_wakeup && below_floor_allowed && lower_urgency)

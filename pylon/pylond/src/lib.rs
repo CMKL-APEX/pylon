@@ -33,6 +33,36 @@ pub const DEFAULT_SOCKET_PATH: &str = "/run/pylon/pylond.sock";
 /// Maximum number of physical CPUs tracked in the `scx_pylon` BPF map.
 pub const MAX_PCPUS: usize = 256;
 
+/// Counters the engine (Plane 2) publishes for the metrics exporter.
+#[derive(Debug, Default)]
+pub struct EngineCounters {
+    busy_ns: AtomicU64,
+    sweeps: AtomicU64,
+}
+
+impl EngineCounters {
+    /// Adds `busy_cycles` counter ticks at `counter_khz` spent in `sweeps` sweeps.
+    pub fn add(&self, busy_cycles: u64, sweeps: u64, counter_khz: u64) {
+        let busy_ns = u128::from(busy_cycles) * 1_000_000 / u128::from(counter_khz.max(1));
+        self.busy_ns.fetch_add(
+            u64::try_from(busy_ns).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        self.sweeps.fetch_add(sweeps, Ordering::Relaxed);
+    }
+
+    /// Time the engine has spent in its sweeps, in nanoseconds. Pauses between sweeps don't
+    /// count.
+    pub fn busy_ns(&self) -> u64 {
+        self.busy_ns.load(Ordering::Relaxed)
+    }
+
+    /// Sweeps the engine has run.
+    pub fn sweeps(&self) -> u64 {
+        self.sweeps.load(Ordering::Relaxed)
+    }
+}
+
 /// Errors returned by `pylond` operations.
 #[derive(Debug, Error)]
 pub enum Error {
@@ -1497,7 +1527,8 @@ mod tests {
     use super::*;
     use crate::control::{ControlPlane, send_policy_update, send_registration};
     use crate::engine::{
-        MatrixEngine, SHARE_ROTATION_US, SPARE_CORE_TENURE_US, calibrate_tsc_khz,
+        FLOOR_PREEMPT_INTERVAL_US, FORCE_HANDOFF_US, MatrixEngine, REVOKE_GRACE_PERIOD_US,
+        REVOKE_RESIGNAL_US, SHARE_ROTATION_US, SPARE_CORE_TENURE_US, calibrate_tsc_khz,
         detect_timed_wait, pause_cycles, read_tsc,
     };
 
@@ -1925,6 +1956,140 @@ mod tests {
             }
         ));
         assert_eq!(recipient.handle.floor_preempt_tsc(), later);
+    }
+
+    /// The engine reports when a sweep would next act with no input changed (spec 11 §3.3):
+    /// the end of the floor-preemption interval, then the revocation's deadline, its
+    /// re-signals and its forced handoff. A sweep just before each acts on nothing.
+    #[test]
+    fn test_plane2_reports_floor_and_revocation_deadlines() {
+        let snapshot: Arc<VmSnapshot> = Arc::new(ArcSwap::from_pointee(Vec::new()));
+        let pcpu_owners = Arc::new(PcpuOwnerTable::new_in_memory());
+        let mut engine = test_engine(Arc::clone(&snapshot), Arc::clone(&pcpu_owners), &[4]);
+        let us = TEST_TSC_KHZ / 1000;
+
+        let donor = build_test_vm(10, 1, 1, 1, 1);
+        let recipient = build_test_vm(20, 1, 0, 1, 1);
+        donor
+            .handle
+            .shared_page()
+            .telemetry
+            .runnable_threads
+            .store(1, Ordering::Release);
+        ControlPlane::publish_vm_handle(&snapshot, donor.handle.clone());
+        ControlPlane::publish_vm_handle(&snapshot, recipient.handle.clone());
+        engine.poll_once(1_000);
+        donor.handle.host_page().vcpus[0]
+            .state
+            .store(VCPU_STATE_RUNNING, Ordering::Release);
+        recipient
+            .handle
+            .shared_page()
+            .telemetry
+            .next_timer_tsc
+            .store(1, Ordering::Release);
+        recipient.handle.set_floor_preempt_tsc(1_500);
+        engine.poll_once(2_000);
+        assert!(!engine.in_flight());
+
+        // The recipient may take the donor's floor core once the interval has passed.
+        let ready = 1_500 + FLOOR_PREEMPT_INTERVAL_US * us;
+        assert_eq!(engine.next_deadline_tsc(), ready);
+        engine.poll_once(ready - 1);
+        assert_eq!(
+            engine.core_state(4),
+            CoreState::Assigned { vm_id: 10, vcpu: 0 }
+        );
+        engine.poll_once(ready);
+        assert!(matches!(engine.core_state(4), CoreState::Revoking { .. }));
+        assert!(engine.in_flight());
+
+        // The donor is signalled at the end of its grace, not before.
+        let deadline = ready + REVOKE_GRACE_PERIOD_US * us;
+        assert_eq!(engine.next_deadline_tsc(), deadline);
+        engine.poll_once(deadline - 1);
+        assert_eq!(donor.handle.forced_preempt_count(), 0);
+        engine.poll_once(deadline);
+        assert_eq!(donor.handle.forced_preempt_count(), 1);
+
+        // Then re-signalled 10 µs later, and 10 µs after that (the interval is the time since
+        // the first signal, at least `REVOKE_RESIGNAL_US`).
+        assert_eq!(
+            engine.next_deadline_tsc(),
+            deadline + REVOKE_RESIGNAL_US * us
+        );
+        engine.poll_once(deadline + REVOKE_RESIGNAL_US * us);
+        assert_eq!(
+            engine.next_deadline_tsc(),
+            deadline + 2 * REVOKE_RESIGNAL_US * us
+        );
+
+        // The core moves without a park `FORCE_HANDOFF_US` after the first signal.
+        let force = deadline + FORCE_HANDOFF_US * us;
+        engine.poll_once(force - 1);
+        assert!(matches!(engine.core_state(4), CoreState::Revoking { .. }));
+        engine.poll_once(force);
+        assert_eq!(
+            engine.core_state(4),
+            CoreState::Assigned { vm_id: 20, vcpu: 0 }
+        );
+    }
+
+    /// A zero-core VM's park timer is a deadline: the engine reports it, and a sweep just
+    /// before it gives the VM no core.
+    #[test]
+    fn test_plane2_reports_park_timer_deadline() {
+        let snapshot: Arc<VmSnapshot> = Arc::new(ArcSwap::from_pointee(Vec::new()));
+        let pcpu_owners = Arc::new(PcpuOwnerTable::new_in_memory());
+        let mut engine = test_engine(Arc::clone(&snapshot), Arc::clone(&pcpu_owners), &[2]);
+
+        let vm = build_test_vm(1, 4, 0, 4, 1);
+        let host = vm.handle.host_page();
+        host.vcpus[1]
+            .park_timer_deadline_tsc
+            .store(50_000, Ordering::Release);
+        host.vcpus[3]
+            .park_timer_deadline_tsc
+            .store(5_000, Ordering::Release);
+        ControlPlane::publish_vm_handle(&snapshot, vm.handle.clone());
+
+        engine.poll_once(1_000);
+        assert!(!engine.in_flight());
+        assert_eq!(engine.next_deadline_tsc(), 5_000);
+        engine.poll_once(4_999);
+        assert_eq!(engine.core_state(2), CoreState::Idle);
+        engine.poll_once(5_000);
+        assert_eq!(
+            engine.core_state(2),
+            CoreState::Assigned { vm_id: 1, vcpu: 3 }
+        );
+        // The core is on its way until the vCPU is seen running.
+        assert!(engine.in_flight());
+    }
+
+    /// A VM that holds the cores it wants leaves nothing in flight and no deadline: only an
+    /// input can change what the engine does.
+    #[test]
+    fn test_plane2_steady_state_has_no_deadline() {
+        let snapshot: Arc<VmSnapshot> = Arc::new(ArcSwap::from_pointee(Vec::new()));
+        let pcpu_owners = Arc::new(PcpuOwnerTable::new_in_memory());
+        let mut engine = test_engine(Arc::clone(&snapshot), Arc::clone(&pcpu_owners), &[2, 3]);
+
+        let vm = build_test_vm(1, 2, 0, 2, 1);
+        vm.handle
+            .shared_page()
+            .telemetry
+            .runnable_threads
+            .store(1, Ordering::Release);
+        ControlPlane::publish_vm_handle(&snapshot, vm.handle.clone());
+        engine.poll_once(1_000);
+        assert!(engine.in_flight());
+        vm.handle.host_page().vcpus[0]
+            .state
+            .store(VCPU_STATE_RUNNING, Ordering::Release);
+        engine.poll_once(2_000);
+        assert!(!engine.in_flight());
+        assert_eq!(engine.next_deadline_tsc(), u64::MAX);
     }
 
     #[test]

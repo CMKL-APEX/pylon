@@ -146,8 +146,21 @@ which a later sweep would act with no input changed:
   SHARE_ROTATION_US`, the `SPARE_CORE_TENURE_US` of the cores it would
   take.
 
-`poll_once` keeps no allocation, lock or syscall. A deadline in the
-past counts as "now" and keeps the engine in SWEEP.
+`poll_once` keeps no allocation, lock or syscall. Only a time still
+ahead counts. A time already passed was acted on in this sweep, or
+waits on an input: a zero-core VM whose timer is due but that can't
+take a core yet waits for a donor, and counting its timer would keep
+the engine in SWEEP for as long as it waits.
+
+A revocation that phase 3 starts notes its own deadline, since phase 2
+ran before it existed. Everything else phase 3 starts (an assignment,
+a woken grant, a floor or share timestamp) puts a handoff in flight,
+so the next sweep follows without a pause and notes it.
+
+Urgency is not a deadline. A VM's urgency grows with its `head_wait`,
+which moves continuously, but it only orders VMs that want cores at
+the same sweep, and only a zero-core wakeup compares it with a donor's;
+the fallback sweep covers that.
 
 A missed deadline only delays an action until the fallback sweep. A
 test (§7, A1) checks that none is missed.
