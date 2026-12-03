@@ -2,7 +2,8 @@
 
 With `--metrics-port`, `pylond` serves Prometheus text-format metrics at
 `http://<metrics-addr>:<port>/metrics` (and at `/`); any other path gets a 404. Every metric has one
-label, `vm_id`, and one series per registered VM, except where noted.
+label, `vm_id`, and one series per registered VM, except the engine's
+metrics below.
 
 | Metric | Type | Meaning |
 |---|---|---|
@@ -18,6 +19,17 @@ label, `vm_id`, and one series per registered VM, except where noted.
 | `pylon_vm_runnable_threads` | gauge | Runnable threads the guest last reported. |
 | `pylon_vm_min_cores` | gauge | Current `min_cores`. |
 | `pylon_vm_max_cores` | gauge | Current `max_cores`. |
+
+Two metrics describe `pylond`'s engine itself and have no label:
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `pylon_engine_busy_seconds_total` | counter | Time the engine spent in its sweeps, not counting the pauses between them. Updated once a millisecond. |
+| `pylon_engine_sweeps_total` | counter | Sweeps the engine ran. Updated once a millisecond. |
+
+Their rates give the engine's busy fraction and its mean sweep cost:
+`rate(pylon_engine_busy_seconds_total[1m])` and
+`rate(pylon_engine_busy_seconds_total[1m]) / rate(pylon_engine_sweeps_total[1m])`.
 
 The latency histograms are measured by `pylond`'s engine, which sees each step in its sweep: a value is late by at most one sweep (333 ns).
 

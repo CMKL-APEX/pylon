@@ -26,9 +26,10 @@ use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant, MissedTickBehavior, interval, sleep, timeout};
 
 use crate::{
-    Error, LATENCY_BUCKETS_US, LatencyHistogram, MAX_VM_SLOTS, VM_SLOT_NONE, VcpuThread, VmHandle,
-    VmPolicyUpdateRequest, VmPolicyUpdateResponse, VmRegistrationRequest, VmRegistrationResponse,
-    VmSnapshot, VmStats, VmStatsRequest, VmStatsResponse, pin_current_thread_to_core,
+    EngineCounters, Error, LATENCY_BUCKETS_US, LatencyHistogram, MAX_VM_SLOTS, VM_SLOT_NONE,
+    VcpuThread, VmHandle, VmPolicyUpdateRequest, VmPolicyUpdateResponse, VmRegistrationRequest,
+    VmRegistrationResponse, VmSnapshot, VmStats, VmStatsRequest, VmStatsResponse,
+    pin_current_thread_to_core,
 };
 
 /// Maximum number of file descriptors passed in a single `SCM_RIGHTS` registration message
@@ -788,6 +789,7 @@ pub fn recv_msg_with_fds(sock_fd: RawFd) -> io::Result<(Vec<u8>, Vec<OwnedFd>)> 
 pub async fn run_prometheus_server(
     bind_addr: String,
     vm_snapshot: Arc<VmSnapshot>,
+    engine: Arc<EngineCounters>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let listener = match TcpListener::bind(&bind_addr).await {
@@ -821,6 +823,7 @@ pub async fn run_prometheus_server(
                     continue;
                 };
                 let snapshot = Arc::clone(&vm_snapshot);
+                let engine = Arc::clone(&engine);
                 limit.spawn(permit, async move {
                     use tokio::io::{AsyncReadExt, AsyncWriteExt};
                     let mut buf = [0u8; 1024];
@@ -848,6 +851,13 @@ pub async fn run_prometheus_server(
                         body.push_str("# TYPE pylon_vm_min_cores gauge\n");
                         body.push_str("# HELP pylon_vm_max_cores Maximum configured physical cores\n");
                         body.push_str("# TYPE pylon_vm_max_cores gauge\n");
+
+                        body.push_str("# HELP pylon_engine_busy_seconds_total Time the engine spent in its sweeps, not counting the pauses between them\n");
+                        body.push_str("# TYPE pylon_engine_busy_seconds_total counter\n");
+                        body.push_str(&format!("pylon_engine_busy_seconds_total {:.6}\n", engine.busy_ns() as f64 / 1e9));
+                        body.push_str("# HELP pylon_engine_sweeps_total Sweeps the engine ran\n");
+                        body.push_str("# TYPE pylon_engine_sweeps_total counter\n");
+                        body.push_str(&format!("pylon_engine_sweeps_total {}\n", engine.sweeps()));
 
                         let vms = snapshot.load();
                         for vm in vms.iter() {

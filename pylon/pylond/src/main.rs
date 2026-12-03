@@ -22,8 +22,8 @@ use pylond::engine::{
     default_counter_khz,
 };
 use pylond::{
-    BLOCKED_WRITE_LIMIT, DEFAULT_SOCKET_PATH, MAX_PCPUS, PcpuOwnerTable, VmSnapshot, VmVcpusTable,
-    WriteWatch,
+    BLOCKED_WRITE_LIMIT, DEFAULT_SOCKET_PATH, EngineCounters, MAX_PCPUS, PcpuOwnerTable,
+    VmSnapshot, VmVcpusTable, WriteWatch,
 };
 use scx_pylon::coresched::{CookieDenial, GuardMode, KernelCoreSched};
 use tokio::runtime::Builder;
@@ -385,6 +385,8 @@ fn main() -> Result<()> {
         .context("failed to spawn the write watchdog thread")?;
 
     // Launch Plane 2 (Real-Time Matrix Engine on Host Core 1).
+    let engine_counters = Arc::new(EngineCounters::default());
+    let metrics_engine = Arc::clone(&engine_counters);
     let engine_snapshot = Arc::clone(&vm_snapshot);
     let engine_owners = Arc::clone(&pcpu_owners);
     let engine_stop = Arc::clone(&stop_flag);
@@ -395,7 +397,8 @@ fn main() -> Result<()> {
         .spawn(move || {
             let mut engine = MatrixEngine::new(engine_snapshot, engine_owners, &tenant_pcpus)
                 .with_vm_vcpus(vm_vcpus)
-                .with_write_watch(write_watch);
+                .with_write_watch(write_watch)
+                .with_counters(engine_counters);
             engine.set_engine_cpu(engine_cpu);
             engine.set_revocation_timing(revoke_grace_us, force_handoff_us);
             if let Some(tsc_khz) = host_tsc_khz {
@@ -424,7 +427,13 @@ fn main() -> Result<()> {
         let metrics_snapshot = Arc::clone(&vm_snapshot);
         let metrics_shutdown = shutdown_rx.clone();
         rt.spawn(async move {
-            run_prometheus_server(bind_addr, metrics_snapshot, metrics_shutdown).await;
+            run_prometheus_server(
+                bind_addr,
+                metrics_snapshot,
+                metrics_engine,
+                metrics_shutdown,
+            )
+            .await;
         });
     }
     let control_res = rt.block_on(control.run(shutdown_rx));
