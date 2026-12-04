@@ -5,15 +5,16 @@
 
 use std::array::from_fn;
 use std::fs::{self, OpenOptions};
-use std::io;
 use std::mem::{offset_of, size_of};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::path::Path;
 use std::result::Result as StdResult;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::{fmt, io};
 
 use libbpf_rs::{
     AsRawLibbpf, Link, MapCore, MapFlags, MapHandle, MapType, Object, ObjectBuilder, OpenObject,
+    RingBuffer, RingBufferBuilder,
 };
 use memmap2::{MmapMut, MmapOptions};
 use thiserror::Error;
@@ -38,8 +39,57 @@ pub const VCPU_DOM_MAP_NAME: &str = "pylon_vcpu_dom";
 /// `scx_pylon.bpf.o` (`spec/08-park-in-kvm.md` §4.3).
 pub const VM_VCPUS_MAP_NAME: &str = "pylon_vm_vcpus";
 
+/// Name of the `BPF_F_MMAPABLE` array through which `pylond`'s engine says it may be asleep
+/// (`spec/11-adaptive-engine.md` §3.6).
+pub const ENGINE_MAP_NAME: &str = "pylon_engine";
+
+/// Name of the ring buffer through which `scx_pylon` wakes a sleeping engine for a woken vCPU.
+pub const ENGINE_EVENTS_MAP_NAME: &str = "pylon_engine_events";
+
 /// VM slots in `pylon_vm_vcpus`.
 pub const MAX_VM_SLOTS: usize = 64;
+
+/// Byte size of `pylon_engine`: one `waiting` `u32` and its padding.
+pub const ENGINE_MAP_BYTES: usize = 2 * size_of::<u32>();
+
+/// What `scx_pylon` gives the adaptive engine (`spec/11-adaptive-engine.md` §3.6): a ring
+/// buffer that becomes readable when a vCPU is woken while the engine says it may be asleep,
+/// and the word in which it says so.
+pub struct EngineEvents {
+    ring: RingBuffer<'static>,
+    waiting: MmapMut,
+}
+
+impl EngineEvents {
+    /// The descriptor that becomes readable when records arrive.
+    pub fn fd(&self) -> BorrowedFd<'_> {
+        // SAFETY: the ring buffer's epoll descriptor stays open for as long as `self.ring`.
+        unsafe { BorrowedFd::borrow_raw(self.ring.epoll_fd()) }
+    }
+
+    /// Consumes every record, and returns how many there were.
+    pub fn drain(&self) -> usize {
+        usize::try_from(self.ring.consume_raw()).unwrap_or(0)
+    }
+
+    /// Tells `scx_pylon` whether the engine may be asleep.
+    pub fn set_waiting(&self, waiting: bool) {
+        #[expect(
+            clippy::cast_ptr_alignment,
+            reason = "mmap(2) returns page-aligned memory"
+        )]
+        // SAFETY: the mapping holds at least `ENGINE_MAP_BYTES` page-aligned bytes, and the BPF
+        // program only reads the word with a volatile load.
+        let word = unsafe { &*self.waiting.as_ptr().cast::<AtomicU32>() };
+        word.store(u32::from(waiting), Ordering::Relaxed);
+    }
+}
+
+impl fmt::Debug for EngineEvents {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EngineEvents").finish_non_exhaustive()
+    }
+}
 
 /// Byte size of `pylon_vm_vcpus`: one `parked` and one `woken` `u64` per VM slot.
 pub const VM_VCPUS_MAP_BYTES: usize = MAX_VM_SLOTS * 2 * size_of::<u64>();
@@ -737,6 +787,34 @@ impl ScxPylonUserspace {
                 .map_mut(map.as_fd().as_raw_fd())
                 .map_err(Error::Io)
         }
+    }
+
+    /// Opens what the adaptive engine waits on (`spec/11-adaptive-engine.md` §3.6). The ring
+    /// buffer refers to the map by descriptor, so the `Object` from `into_parts` must outlive
+    /// it.
+    pub fn engine_events(&self) -> Result<EngineEvents> {
+        let find = |map_name: &'static str| {
+            self._obj
+                .maps()
+                .find(|m| m.name() == map_name)
+                .ok_or(Error::MissingMap { map_name })
+        };
+        let engine = find(ENGINE_MAP_NAME)?;
+        // SAFETY: `engine` is the loaded `BPF_F_MMAPABLE` array `pylon_engine` of one 8-byte
+        // value, and every access to it goes through a 32-bit atomic.
+        let waiting = unsafe {
+            MmapOptions::new()
+                .len(ENGINE_MAP_BYTES)
+                .map_mut(engine.as_fd().as_raw_fd())
+                .map_err(Error::Io)?
+        };
+        let events = find(ENGINE_EVENTS_MAP_NAME)?;
+        let mut builder = RingBufferBuilder::new();
+        builder
+            .add(&events, |_record: &[u8]| 0)
+            .map_err(Error::Bpf)?;
+        let ring = builder.build().map_err(Error::Bpf)?;
+        Ok(EngineEvents { ring, waiting })
     }
 
     /// Consumes the loader handle and returns the `PcpuOwnerMap`, the struct_ops

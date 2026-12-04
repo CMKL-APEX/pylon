@@ -176,6 +176,35 @@ struct {
     __type(value, struct pylon_vm_vcpus);
 } pylon_vm_vcpus SEC(".maps");
 
+/*
+ * What pylond's engine tells scx_pylon (spec 11 §3.6): `waiting` is non-zero
+ * while the engine may be asleep. Written by pylond.
+ */
+struct pylon_engine {
+    __u32 waiting;
+    __u32 _pad;
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __uint(map_flags, BPF_F_MMAPABLE);
+    __type(key, __u32);
+    __type(value, struct pylon_engine);
+} pylon_engine SEC(".maps");
+
+/*
+ * Woken vCPUs, for a sleeping engine: one record, the VM slot in the high 16
+ * bits and the vCPU in the low ones, each time a vCPU's woken bit goes from 0
+ * to 1 while `waiting` is set. The record's wake-up ends the engine's sleep;
+ * the engine then reads the woken masks themselves, so a full ring loses
+ * nothing.
+ */
+struct {
+    __uint(type, BPF_MAP_TYPE_RINGBUF);
+    __uint(max_entries, 4096);
+} pylon_engine_events SEC(".maps");
+
 struct pylon_task_ctx {
     /* tgid of the VMM process once the task has owned a pCPU or pylond has
      * listed it in pylon_vcpu_dom, else 0 */
@@ -419,6 +448,23 @@ static __always_inline bool is_parked(const struct pylon_task_ctx *tctx)
            (*(volatile __u64 *)&v->parked & (1ULL << tctx->vcpu));
 }
 
+/*
+ * Wakes pylond's engine if it may be asleep (spec 11 §3.6). The fetch-and-or
+ * that set the woken bit is a full barrier, which pairs with the engine's
+ * fence after it sets `waiting` (§3.8): either this sees `waiting`, or the
+ * engine's next sweep sees the bit.
+ */
+static __always_inline void notify_engine(const struct pylon_task_ctx *tctx)
+{
+    __u32 key = 0;
+    struct pylon_engine *engine = bpf_map_lookup_elem(&pylon_engine, &key);
+    if (!engine || !*(volatile __u32 *)&engine->waiting) {
+        return;
+    }
+    __u32 record = ((__u32)tctx->slot << 16) | tctx->vcpu;
+    bpf_ringbuf_output(&pylon_engine_events, &record, sizeof(record), BPF_RB_FORCE_WAKEUP);
+}
+
 /* Sets or clears @tctx's vCPU's bit in its VM's woken mask. */
 static __always_inline void set_woken(const struct pylon_task_ctx *tctx, bool woken)
 {
@@ -428,7 +474,9 @@ static __always_inline void set_woken(const struct pylon_task_ctx *tctx, bool wo
     }
     __u64 bit = 1ULL << tctx->vcpu;
     if (woken) {
-        __sync_fetch_and_or(&v->woken, bit);
+        if (!(__sync_fetch_and_or(&v->woken, bit) & bit)) {
+            notify_engine(tctx);
+        }
     } else if (*(volatile __u64 *)&v->woken & bit) {
         __sync_fetch_and_and(&v->woken, ~bit);
     }

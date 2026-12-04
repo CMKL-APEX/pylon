@@ -364,7 +364,7 @@ fn main() -> Result<()> {
     // give two VMs sibling threads of one core.
     let smt_ring = scx.as_ref().map(|_| scx_pylon::host_smt_ring());
 
-    let (pcpu_owners, vcpu_domains, vm_vcpus, _scx_handle) = if let Some(scx) = scx {
+    let (pcpu_owners, vcpu_domains, vm_vcpus, engine_events, _scx_handle) = if let Some(scx) = scx {
         // Plane 1 lists registered vCPU threads here, so scx_pylon isolates them before they
         // own a pCPU.
         let vcpu_domains = scx
@@ -379,6 +379,14 @@ fn main() -> Result<()> {
         let kick = scx
             .owner_kick()
             .context("failed to open scx_pylon's owner kick")?;
+        // The adaptive engine waits on these for woken vCPUs (spec 11 §3.6).
+        let events = match scx.engine_events() {
+            Ok(events) => Some(events),
+            Err(err) => {
+                warn!("scx_pylon's engine events are unavailable: {err}");
+                None
+            }
+        };
         let (owner_map, link, guard_links, obj) = scx.into_parts();
         info!("scx_pylon attached successfully; kernel sched_ext is active");
         let table = PcpuOwnerTable::from_mmap(owner_map.into_mmap())
@@ -388,6 +396,7 @@ fn main() -> Result<()> {
             Arc::new(table),
             Some(vcpu_domains),
             Arc::new(vm_vcpus),
+            events,
             Some((link, guard_links, obj)),
         )
     } else if let Some(ref path) = args.pcpu_map_file {
@@ -403,12 +412,14 @@ fn main() -> Result<()> {
             None,
             Arc::new(VmVcpusTable::new_in_memory()),
             None,
+            None,
         )
     } else {
         (
             Arc::new(PcpuOwnerTable::new_in_memory()),
             None,
             Arc::new(VmVcpusTable::new_in_memory()),
+            None,
             None,
         )
     };
@@ -452,6 +463,9 @@ fn main() -> Result<()> {
             engine.set_engine_cpu(engine_cpu);
             engine.set_revocation_timing(revoke_grace_us, force_handoff_us);
             engine.set_mode(engine_mode);
+            if let Some(events) = engine_events {
+                engine = engine.with_engine_events(events);
+            }
             if let Some(tsc_khz) = host_tsc_khz {
                 engine.set_host_tsc_khz(tsc_khz);
             }

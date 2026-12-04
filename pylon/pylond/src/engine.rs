@@ -21,9 +21,9 @@ use pylon_abi::clock::{architectural_counter_khz, read_counter};
 use pylon_abi::{
     MAX_VCPUS, PCPU_UNASSIGNED, PylonHostVcpuSlot, VCPU_STATE_PARKED, VCPU_STATE_RUNNING,
 };
-use scx_pylon::PcpuOwnerFlags;
+use scx_pylon::{EngineEvents, PcpuOwnerFlags};
 
-use crate::wait::{self, EngineSleeper, ResumeLatencyLimit};
+use crate::wait::{self, Drained, EngineSleeper, ResumeLatencyLimit};
 use crate::{
     CoreState, EngineCounters, Error, MAX_PCPUS, MAX_VM_SLOTS, PcpuOwnerTable, VM_SLOT_NONE,
     VmHandle, VmSnapshot, VmVcpusTable, WakeReason, WriteWatch, pin_current_thread_to_core,
@@ -509,6 +509,8 @@ pub struct MatrixEngine {
     counters: Arc<EngineCounters>,
     /// How the engine waits between sweeps.
     mode: EngineMode,
+    /// What `scx_pylon` wakes the adaptive engine with, if it is attached.
+    engine_events: Option<EngineEvents>,
     /// Bounds the engine's writes to VMs' `eventfd`s, if set.
     write_watch: Option<Arc<WriteWatch>>,
 }
@@ -559,6 +561,7 @@ impl MatrixEngine {
             next_deadline_tsc: u64::MAX,
             counters: Arc::new(EngineCounters::default()),
             mode: EngineMode::Poll,
+            engine_events: None,
             write_watch: None,
             host_tsc_khz: default_counter_khz(),
             has_timed_wait,
@@ -600,6 +603,13 @@ impl MatrixEngine {
     #[must_use]
     pub fn with_vm_vcpus(mut self, table: Arc<VmVcpusTable>) -> Self {
         self.vm_vcpus = table;
+        self
+    }
+
+    /// Waits on `events` from `scx_pylon` in adaptive mode (spec 11 §3.6).
+    #[must_use]
+    pub fn with_engine_events(mut self, events: EngineEvents) -> Self {
+        self.engine_events = Some(events);
         self
     }
 
@@ -787,9 +797,18 @@ impl MatrixEngine {
                         .sleep(cycles_to_ns(until_tsc.saturating_sub(sweep_end), khz));
                     let woke_tsc = read_tsc();
                     let slept = cycles_to_ns(woke_tsc.saturating_sub(sweep_end), khz);
-                    if rung && adaptive.sleeper.drain() > 0 {
+                    let drained = if rung {
+                        adaptive.sleeper.drain()
+                    } else {
+                        Drained::default()
+                    };
+                    let woken =
+                        drained.other && self.engine_events.as_ref().is_some_and(|e| e.drain() > 0);
+                    if drained.doorbells > 0 {
                         self.counters
                             .record_sleep(slept, WakeReason::Doorbell, None);
+                    } else if woken {
+                        self.counters.record_sleep(slept, WakeReason::Bpf, None);
                     } else {
                         let late = cycles_to_ns(woke_tsc.saturating_sub(until_tsc), khz) / 1000;
                         self.counters.record_sleep(slept, reason, Some(late));
@@ -854,6 +873,9 @@ impl MatrixEngine {
     /// full fence, so the sweeps after it see any state a VMM published before reading it.
     fn set_waiting(&self, adaptive: &mut Adaptive, waiting: bool) {
         adaptive.waiting = waiting;
+        if let Some(events) = &self.engine_events {
+            events.set_waiting(waiting);
+        }
         if let Some(synced) = &adaptive.synced {
             for vm in synced.iter() {
                 vm.set_engine_waiting(waiting);
@@ -883,6 +905,13 @@ impl MatrixEngine {
                 return None;
             }
         };
+        if let Some(events) = &self.engine_events
+            && let Err(err) = sleeper.add_other(events.fd())
+        {
+            warn!(
+                "Plane 2 can't wait on scx_pylon's events ({err}); the fallback sweep covers them"
+            );
+        }
         let resume_limit = if resume_latency_us > 0 {
             ResumeLatencyLimit::set(self.engine_cpu, resume_latency_us)
                 .inspect_err(|err| {

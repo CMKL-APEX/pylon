@@ -204,13 +204,16 @@ sweeps, the VMM pays one load.
 `scx_pylon` sets a `woken` bit when KVM wakes a parked vCPU with no
 core. It gains:
 
-- a `BPF_MAP_TYPE_RINGBUF` (one page), and
-- `engine_waiting` in the mmapable control map `pylond` already maps.
+- a `BPF_MAP_TYPE_RINGBUF` (one page), `pylon_engine_events`, and
+- `pylon_engine`, a one-entry mmapable array holding `waiting`, which
+  `pylond` maps and sets with the host pages' `engine_waiting`.
 
 In `set_woken`, when a bit goes from 0 to 1 and `engine_waiting` is
 set, it submits an 8-byte record (the VM slot and vCPU) with
-`BPF_RB_FORCE_WAKEUP`. `pylond` adds the ring buffer's fd to the
-engine's wait set and drains it after the wait. A full ring drops the
+`BPF_RB_FORCE_WAKEUP`. The fetch-and-or that sets the bit is a full
+barrier, so the ordering of §3.8 holds. `pylond` adds the ring buffer's
+epoll descriptor (libbpf's) to the engine's wait set and consumes the
+records after the wait. A full ring drops the
 record; the engine is already woken, and the sweep reads the masks
 directly.
 
