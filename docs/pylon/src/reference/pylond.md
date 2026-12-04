@@ -62,7 +62,10 @@ option ([VMs that park inside KVM](../operator-guide/pylond.md#vms-that-park-ins
 
 ## Exit
 
-`pylond` exits on `SIGTERM` or `SIGINT` (default signal handling), or
-when the control plane fails, for example if it can't bind the socket.
+`pylond` exits on `SIGTERM` or `SIGINT`, or when the control plane
+fails, for example if it can't bind the socket. On a signal it stops the
+control plane and the engine first, so the engine puts back the resume
+latency limit of its CPU; a `pylond` killed with `SIGKILL` leaves the
+limit in place.
 `scx_pylon`, if attached, is detached by the kernel when the process
 exits.

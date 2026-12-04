@@ -28,6 +28,7 @@ use pylond::{
 };
 use scx_pylon::coresched::{CookieDenial, GuardMode, KernelCoreSched};
 use tokio::runtime::Builder;
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
 /// Pylon Node Core Arbiter Daemon (`pylond`).
@@ -486,6 +487,26 @@ fn main() -> Result<()> {
             .await;
         });
     }
+    // `SIGTERM` (as from `systemctl stop`) and `SIGINT` stop `pylond` in order, so the engine
+    // thread puts back what it changed, such as its CPU's resume latency limit.
+    let signal_shutdown = shutdown_tx.clone();
+    rt.spawn(async move {
+        let (mut term, mut int) = match (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::interrupt()),
+        ) {
+            (Ok(term), Ok(int)) => (term, int),
+            (Err(err), _) | (_, Err(err)) => {
+                warn!("Can't handle SIGTERM and SIGINT ({err}); they stop pylond at once");
+                return;
+            }
+        };
+        tokio::select! {
+            _ = term.recv() => info!("SIGTERM received; stopping"),
+            _ = int.recv() => info!("SIGINT received; stopping"),
+        }
+        let _ = signal_shutdown.send(true);
+    });
     let control_res = rt.block_on(control.run(shutdown_rx));
 
     stop_flag.store(true, Ordering::Release);
