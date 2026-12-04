@@ -1909,6 +1909,45 @@ mod tests {
     }
 
     #[test]
+    fn test_plane2_running_vcpu_that_parks_as_it_gets_a_core_gives_it_back() {
+        let snapshot: Arc<VmSnapshot> = Arc::new(ArcSwap::from_pointee(Vec::new()));
+        let pcpu_owners = Arc::new(PcpuOwnerTable::new_in_memory());
+        let mut engine = test_engine(Arc::clone(&snapshot), Arc::clone(&pcpu_owners), &[2]);
+
+        let vm = build_test_vm(1, 1, 0, 1, 1);
+        let slot = &vm.handle.host_page().vcpus[0];
+        slot.state.store(VCPU_STATE_RUNNING, Ordering::Release);
+        ControlPlane::publish_vm_handle(&snapshot, vm.handle.clone());
+        vm.handle
+            .shared_page()
+            .telemetry
+            .runnable_threads
+            .store(1, Ordering::Release);
+
+        // The VMM has bumped `yield_count` for a park but not yet published `PARKED` when the
+        // engine gives the running vCPU a core: it isn't woken.
+        slot.yield_count.store(1, Ordering::Release);
+        engine.poll_once(1_000);
+        assert_eq!(
+            engine.core_state(2),
+            CoreState::Assigned { vm_id: 1, vcpu: 0 }
+        );
+        read_eventfd(vm.wake_fds[0].as_raw_fd()).unwrap_err();
+
+        // It parks with the count the engine read. The engine takes the core back, and a core
+        // it gives the vCPU again comes with a wake.
+        slot.state.store(VCPU_STATE_PARKED, Ordering::Release);
+        engine.poll_once(2_000);
+        match engine.core_state(2) {
+            CoreState::Idle => {}
+            CoreState::Assigned { vm_id: 1, vcpu: 0 } => {
+                assert_eq!(read_eventfd(vm.wake_fds[0].as_raw_fd()).unwrap(), 1);
+            }
+            state => panic!("unexpected {state:?}"),
+        }
+    }
+
+    #[test]
     fn test_plane2_min_cores_is_a_floor_under_demand_only() {
         let snapshot: Arc<VmSnapshot> = Arc::new(ArcSwap::from_pointee(Vec::new()));
         let pcpu_owners = Arc::new(PcpuOwnerTable::new_in_memory());
