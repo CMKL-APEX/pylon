@@ -11,14 +11,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use std::{io, mem, ptr, result, thread};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use arc_swap::ArcSwap;
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use log::{info, warn};
 use memmap2::MmapMut;
 use pylond::control::{ControlPlane, run_prometheus_server};
 use pylond::engine::{
-    DEFAULT_ENGINE_CPU, FORCE_HANDOFF_US, MatrixEngine, REVOKE_GRACE_PERIOD_US, calibrate_tsc_khz,
+    DEFAULT_ENGINE_CPU, DEFAULT_FALLBACK_US, DEFAULT_RESUME_LATENCY_US, DEFAULT_SPIN_US,
+    EngineMode, FORCE_HANDOFF_US, MatrixEngine, REVOKE_GRACE_PERIOD_US, calibrate_tsc_khz,
     default_counter_khz,
 };
 use pylond::{
@@ -27,6 +28,7 @@ use pylond::{
 };
 use scx_pylon::coresched::{CookieDenial, GuardMode, KernelCoreSched};
 use tokio::runtime::Builder;
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
 /// Pylon Node Core Arbiter Daemon (`pylond`).
@@ -59,6 +61,27 @@ struct CliArgs {
     /// hands its core over anyway.
     #[arg(long, default_value_t = FORCE_HANDOFF_US, value_parser = clap::value_parser!(u64).range(1..=100_000))]
     force_handoff_us: u64,
+
+    /// How the Plane 2 engine waits between sweeps: `poll` sweeps every 333 ns and keeps its CPU
+    /// busy; `adaptive` sweeps while a handoff is in flight and otherwise sleeps
+    /// (spec/11-adaptive-engine.md).
+    #[arg(long, value_enum, default_value_t)]
+    engine_mode: EngineModeArg,
+
+    /// With `--engine-mode adaptive`, the longest the engine sleeps after a sweep, in
+    /// microseconds: changes no event reports are noticed within this long.
+    #[arg(long, default_value_t = DEFAULT_FALLBACK_US, value_parser = clap::value_parser!(u64).range(1..=100_000))]
+    engine_fallback_us: u64,
+
+    /// With `--engine-mode adaptive`, the shortest sleep, in microseconds: the engine keeps
+    /// sweeping when its next wake-up is closer. Must be less than `--engine-fallback-us`.
+    #[arg(long, default_value_t = DEFAULT_SPIN_US, value_parser = clap::value_parser!(u64).range(0..=100_000))]
+    engine_spin_us: u64,
+
+    /// With `--engine-mode adaptive`, the limit on how long the engine CPU takes to leave an
+    /// idle state, in microseconds, set while `pylond` runs; 0 leaves it alone.
+    #[arg(long, default_value_t = DEFAULT_RESUME_LATENCY_US, value_parser = clap::value_parser!(u64).range(0..=1_000_000))]
+    engine_resume_latency_us: u64,
 
     /// Optional path to a memory-mapped `pylon_pcpu_owners` backing file.
     #[arg(long)]
@@ -102,6 +125,32 @@ struct CliArgs {
     /// Host address for Prometheus metrics HTTP server.
     #[arg(long, default_value = "127.0.0.1")]
     metrics_addr: String,
+}
+
+/// `--engine-mode`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+enum EngineModeArg {
+    /// Sweep every 333 ns, always.
+    #[default]
+    Poll,
+    /// Sleep while no handoff is in flight.
+    Adaptive,
+}
+
+/// The engine mode the options ask for, or why they don't make sense.
+fn engine_mode(args: &CliArgs) -> result::Result<EngineMode, String> {
+    match args.engine_mode {
+        EngineModeArg::Poll => Ok(EngineMode::Poll),
+        EngineModeArg::Adaptive if args.engine_spin_us >= args.engine_fallback_us => Err(format!(
+            "--engine-spin-us ({}) must be less than --engine-fallback-us ({})",
+            args.engine_spin_us, args.engine_fallback_us
+        )),
+        EngineModeArg::Adaptive => Ok(EngineMode::Adaptive {
+            fallback_us: args.engine_fallback_us,
+            spin_us: args.engine_spin_us,
+            resume_latency_us: args.engine_resume_latency_us,
+        }),
+    }
 }
 
 fn parse_socket_mode(spec: &str) -> result::Result<u32, String> {
@@ -240,6 +289,7 @@ fn main() -> Result<()> {
     let args = CliArgs::parse();
     raise_fd_limit();
     let tenant_pcpus = parse_core_list(&args.cores)?;
+    let engine_mode = engine_mode(&args).map_err(|err| anyhow!(err))?;
 
     let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
     let cgroup = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
@@ -401,6 +451,7 @@ fn main() -> Result<()> {
                 .with_counters(engine_counters);
             engine.set_engine_cpu(engine_cpu);
             engine.set_revocation_timing(revoke_grace_us, force_handoff_us);
+            engine.set_mode(engine_mode);
             if let Some(tsc_khz) = host_tsc_khz {
                 engine.set_host_tsc_khz(tsc_khz);
             }
@@ -436,6 +487,26 @@ fn main() -> Result<()> {
             .await;
         });
     }
+    // `SIGTERM` (as from `systemctl stop`) and `SIGINT` stop `pylond` in order, so the engine
+    // thread puts back what it changed, such as its CPU's resume latency limit.
+    let signal_shutdown = shutdown_tx.clone();
+    rt.spawn(async move {
+        let (mut term, mut int) = match (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::interrupt()),
+        ) {
+            (Ok(term), Ok(int)) => (term, int),
+            (Err(err), _) | (_, Err(err)) => {
+                warn!("Can't handle SIGTERM and SIGINT ({err}); they stop pylond at once");
+                return;
+            }
+        };
+        tokio::select! {
+            _ = term.recv() => info!("SIGTERM received; stopping"),
+            _ = int.recv() => info!("SIGINT received; stopping"),
+        }
+        let _ = signal_shutdown.send(true);
+    });
     let control_res = rt.block_on(control.run(shutdown_rx));
 
     stop_flag.store(true, Ordering::Release);
@@ -454,6 +525,38 @@ mod tests {
 
     fn args(flags: &[&str]) -> CliArgs {
         CliArgs::try_parse_from(iter::once("pylond").chain(flags.iter().copied())).unwrap()
+    }
+
+    #[test]
+    fn engine_mode_options() {
+        assert_eq!(engine_mode(&args(&[])), Ok(EngineMode::Poll));
+        assert_eq!(
+            engine_mode(&args(&["--engine-mode", "adaptive"])),
+            Ok(EngineMode::Adaptive {
+                fallback_us: DEFAULT_FALLBACK_US,
+                spin_us: DEFAULT_SPIN_US,
+                resume_latency_us: DEFAULT_RESUME_LATENCY_US,
+            })
+        );
+        engine_mode(&args(&[
+            "--engine-mode",
+            "adaptive",
+            "--engine-spin-us",
+            "50",
+            "--engine-fallback-us",
+            "50",
+        ]))
+        .unwrap_err();
+        // The adaptive options don't matter while polling.
+        assert_eq!(
+            engine_mode(&args(&[
+                "--engine-spin-us",
+                "90",
+                "--engine-fallback-us",
+                "50"
+            ])),
+            Ok(EngineMode::Poll)
+        );
     }
 
     #[test]

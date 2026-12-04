@@ -5,6 +5,7 @@
 
 pub mod control;
 pub mod engine;
+pub mod wait;
 
 use core::array::from_fn;
 use std::ffi::CString;
@@ -33,11 +34,37 @@ pub const DEFAULT_SOCKET_PATH: &str = "/run/pylon/pylond.sock";
 /// Maximum number of physical CPUs tracked in the `scx_pylon` BPF map.
 pub const MAX_PCPUS: usize = 256;
 
+/// Why the adaptive engine woke from a sleep (spec 11 §3.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeReason {
+    /// A time the engine computed in its last sweep (`MatrixEngine::next_deadline_tsc`).
+    Deadline,
+    /// The fallback sweep, `--engine-fallback-us` after the last one.
+    Fallback,
+}
+
+impl WakeReason {
+    /// Every reason, in the order of `EngineCounters::wakeups`.
+    pub const ALL: [WakeReason; 2] = [WakeReason::Deadline, WakeReason::Fallback];
+
+    /// The reason's `reason` label in the metrics.
+    pub fn label(self) -> &'static str {
+        match self {
+            WakeReason::Deadline => "deadline",
+            WakeReason::Fallback => "fallback",
+        }
+    }
+}
+
 /// Counters the engine (Plane 2) publishes for the metrics exporter.
 #[derive(Debug, Default)]
 pub struct EngineCounters {
     busy_ns: AtomicU64,
     sweeps: AtomicU64,
+    sleep_ns: AtomicU64,
+    wakeups: [AtomicU64; WakeReason::ALL.len()],
+    /// How late the engine woke against the time it asked for, in microseconds.
+    pub wake_latency: LatencyHistogram,
 }
 
 impl EngineCounters {
@@ -60,6 +87,24 @@ impl EngineCounters {
     /// Sweeps the engine has run.
     pub fn sweeps(&self) -> u64 {
         self.sweeps.load(Ordering::Relaxed)
+    }
+
+    /// Records a sleep of `slept_ns` nanoseconds that ended for `reason`, `late_us`
+    /// microseconds after the time asked for.
+    pub fn record_sleep(&self, slept_ns: u64, reason: WakeReason, late_us: u64) {
+        self.sleep_ns.fetch_add(slept_ns, Ordering::Relaxed);
+        self.wakeups[reason as usize].fetch_add(1, Ordering::Relaxed);
+        self.wake_latency.record(late_us);
+    }
+
+    /// Time the engine has spent asleep, in nanoseconds.
+    pub fn sleep_ns(&self) -> u64 {
+        self.sleep_ns.load(Ordering::Relaxed)
+    }
+
+    /// Times the engine woke for `reason`.
+    pub fn wakeups(&self, reason: WakeReason) -> u64 {
+        self.wakeups[reason as usize].load(Ordering::Relaxed)
     }
 }
 
@@ -1528,7 +1573,7 @@ mod tests {
     use crate::control::{ControlPlane, send_policy_update, send_registration};
     use crate::engine::{
         FLOOR_PREEMPT_INTERVAL_US, FORCE_HANDOFF_US, MatrixEngine, REVOKE_GRACE_PERIOD_US,
-        REVOKE_RESIGNAL_US, SHARE_ROTATION_US, SPARE_CORE_TENURE_US, calibrate_tsc_khz,
+        REVOKE_RESIGNAL_US, SHARE_ROTATION_US, SPARE_CORE_TENURE_US, Wait, calibrate_tsc_khz,
         detect_timed_wait, pause_cycles, read_tsc,
     };
 
@@ -1864,6 +1909,45 @@ mod tests {
     }
 
     #[test]
+    fn test_plane2_running_vcpu_that_parks_as_it_gets_a_core_gives_it_back() {
+        let snapshot: Arc<VmSnapshot> = Arc::new(ArcSwap::from_pointee(Vec::new()));
+        let pcpu_owners = Arc::new(PcpuOwnerTable::new_in_memory());
+        let mut engine = test_engine(Arc::clone(&snapshot), Arc::clone(&pcpu_owners), &[2]);
+
+        let vm = build_test_vm(1, 1, 0, 1, 1);
+        let slot = &vm.handle.host_page().vcpus[0];
+        slot.state.store(VCPU_STATE_RUNNING, Ordering::Release);
+        ControlPlane::publish_vm_handle(&snapshot, vm.handle.clone());
+        vm.handle
+            .shared_page()
+            .telemetry
+            .runnable_threads
+            .store(1, Ordering::Release);
+
+        // The VMM has bumped `yield_count` for a park but not yet published `PARKED` when the
+        // engine gives the running vCPU a core: it isn't woken.
+        slot.yield_count.store(1, Ordering::Release);
+        engine.poll_once(1_000);
+        assert_eq!(
+            engine.core_state(2),
+            CoreState::Assigned { vm_id: 1, vcpu: 0 }
+        );
+        read_eventfd(vm.wake_fds[0].as_raw_fd()).unwrap_err();
+
+        // It parks with the count the engine read. The engine takes the core back, and a core
+        // it gives the vCPU again comes with a wake.
+        slot.state.store(VCPU_STATE_PARKED, Ordering::Release);
+        engine.poll_once(2_000);
+        match engine.core_state(2) {
+            CoreState::Idle => {}
+            CoreState::Assigned { vm_id: 1, vcpu: 0 } => {
+                assert_eq!(read_eventfd(vm.wake_fds[0].as_raw_fd()).unwrap(), 1);
+            }
+            state => panic!("unexpected {state:?}"),
+        }
+    }
+
+    #[test]
     fn test_plane2_min_cores_is_a_floor_under_demand_only() {
         let snapshot: Arc<VmSnapshot> = Arc::new(ArcSwap::from_pointee(Vec::new()));
         let pcpu_owners = Arc::new(PcpuOwnerTable::new_in_memory());
@@ -2032,6 +2116,103 @@ mod tests {
         assert_eq!(
             engine.core_state(4),
             CoreState::Assigned { vm_id: 20, vcpu: 0 }
+        );
+    }
+
+    /// The adaptive engine makes the same decisions as the polling one (spec 11 §6, V2). Both
+    /// run the floor-core revocation of `test_plane2_reports_floor_and_revocation_deadlines` on
+    /// their own VMs, the polling engine every microsecond, the adaptive one when its wait plan
+    /// says. The times involved are whole microseconds, so the two act at the same instants.
+    #[test]
+    fn test_plane2_adaptive_engine_matches_polling() {
+        let us = TEST_TSC_KHZ / 1000;
+        let step = us;
+        let (fallback, spin) = (50 * us, 20 * us);
+
+        let setup = || {
+            let snapshot: Arc<VmSnapshot> = Arc::new(ArcSwap::from_pointee(Vec::new()));
+            let pcpu_owners = Arc::new(PcpuOwnerTable::new_in_memory());
+            let mut engine = test_engine(Arc::clone(&snapshot), pcpu_owners, &[4]);
+            let donor = build_test_vm(10, 1, 1, 1, 1);
+            let recipient = build_test_vm(20, 1, 0, 1, 1);
+            donor
+                .handle
+                .shared_page()
+                .telemetry
+                .runnable_threads
+                .store(1, Ordering::Release);
+            ControlPlane::publish_vm_handle(&snapshot, donor.handle.clone());
+            ControlPlane::publish_vm_handle(&snapshot, recipient.handle.clone());
+            engine.poll_once(step);
+            donor.handle.host_page().vcpus[0]
+                .state
+                .store(VCPU_STATE_RUNNING, Ordering::Release);
+            recipient
+                .handle
+                .shared_page()
+                .telemetry
+                .next_timer_tsc
+                .store(1, Ordering::Release);
+            recipient.handle.set_floor_preempt_tsc(step);
+            (engine, donor, recipient, snapshot)
+        };
+        let (mut polling, poll_donor, poll_recipient, _poll_snapshot) = setup();
+        let (mut adaptive, ad_donor, ad_recipient, _ad_snapshot) = setup();
+
+        let ready = step + FLOOR_PREEMPT_INTERVAL_US * us;
+        let handed_over = ready + (REVOKE_GRACE_PERIOD_US + FORCE_HANDOFF_US) * us;
+        // The recipient runs on its new core 5 µs after the handoff.
+        let recipient_runs = handed_over + 5 * us;
+        let end = handed_over + 200 * us;
+
+        let mut next_adaptive = 2 * step;
+        let (mut poll_sweeps, mut adaptive_sweeps) = (0u64, 0u64);
+        let mut t = 2 * step;
+        while t <= end {
+            if t == recipient_runs {
+                for rig in [&poll_recipient, &ad_recipient] {
+                    rig.handle.host_page().vcpus[0]
+                        .state
+                        .store(VCPU_STATE_RUNNING, Ordering::Release);
+                }
+            }
+            polling.poll_once(t);
+            poll_sweeps += 1;
+            while next_adaptive <= t {
+                adaptive.poll_once(next_adaptive);
+                adaptive_sweeps += 1;
+                next_adaptive =
+                    match adaptive.plan_wait(next_adaptive, next_adaptive, fallback, spin) {
+                        Wait::Sweep => next_adaptive + step,
+                        Wait::Sleep { until_tsc, .. } => until_tsc,
+                    };
+            }
+            assert_eq!(polling.core_state(4), adaptive.core_state(4), "at {t}");
+            assert_eq!(
+                poll_donor.handle.forced_preempt_count(),
+                ad_donor.handle.forced_preempt_count(),
+                "at {t}"
+            );
+            assert_eq!(
+                poll_donor.handle.handoff_without_park_count(),
+                ad_donor.handle.handoff_without_park_count(),
+                "at {t}"
+            );
+            assert_eq!(
+                poll_recipient.handle.floor_preempt_tsc(),
+                ad_recipient.handle.floor_preempt_tsc(),
+                "at {t}"
+            );
+            t += step;
+        }
+        assert_eq!(
+            adaptive.core_state(4),
+            CoreState::Assigned { vm_id: 20, vcpu: 0 }
+        );
+        // The floor interval (10 ms) passes in fallback sleeps, not sweeps.
+        assert!(
+            adaptive_sweeps * 20 < poll_sweeps,
+            "{adaptive_sweeps} adaptive sweeps against {poll_sweeps}"
         );
     }
 
