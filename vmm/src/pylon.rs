@@ -5,13 +5,13 @@
 
 use std::ffi::CString;
 use std::fs::File;
-use std::io::Read;
+use std::io::Write;
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::ptr::{NonNull, null_mut};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering, fence};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use std::{fmt, io, mem, ptr, result};
@@ -367,6 +367,10 @@ pub struct PylonVmmState {
     unmanaged: AtomicBool,
     /// Wakes the session thread when the state is dropped.
     session_stop: Arc<EventFd>,
+    /// `pylond`'s engine doorbell, from its registration reply: written after a vCPU state is
+    /// published while the engine may be asleep (`spec/11-adaptive-engine.md` §3.5). `None`
+    /// while unmanaged, or with a `pylond` that sent none.
+    engine_doorbell: Mutex<Option<File>>,
     /// Set once `register` has run, so that a VM rebooted in the same process registers once.
     registered: AtomicBool,
 }
@@ -563,6 +567,7 @@ impl PylonVmmState {
             park_bounds: (0..num_vcpus).map(|_| ParkBound::default()).collect(),
             shutting_down: AtomicBool::new(false),
             unmanaged: AtomicBool::new(true),
+            engine_doorbell: Mutex::new(None),
             session_stop: Arc::new(EventFd::new(libc::EFD_NONBLOCK).map_err(Error::EventFdCreate)?),
             registered: AtomicBool::new(false),
         });
@@ -610,6 +615,36 @@ impl PylonVmmState {
         }
     }
 
+    /// Replaces `pylond`'s engine doorbell.
+    fn set_engine_doorbell(&self, doorbell: Option<File>) {
+        if let Ok(mut current) = self.engine_doorbell.lock() {
+            *current = doorbell;
+        }
+    }
+
+    /// Rings `pylond`'s engine doorbell, after a vCPU state was published, if its engine may
+    /// be asleep (`spec/11-adaptive-engine.md` §3.5). The fence orders the state before the
+    /// read of `engine_waiting`, against `pylond`'s fence after it sets it (§3.8): either this
+    /// sees it set, or the engine's next sweep sees the state.
+    fn notify_engine(&self) {
+        fence(Ordering::SeqCst);
+        if self
+            .host_page()
+            .header
+            .engine_waiting
+            .load(Ordering::Relaxed)
+            == 0
+        {
+            return;
+        }
+        if let Ok(doorbell) = self.engine_doorbell.lock()
+            && let Some(doorbell) = doorbell.as_ref()
+        {
+            // A full counter means a ring is pending already.
+            let _ = (&*doorbell).write(&1u64.to_ne_bytes());
+        }
+    }
+
     /// Whether `pylond` manages the VM (`spec/10-pylond-restart.md` §3.2).
     pub fn is_managed(&self) -> bool {
         !self.unmanaged.load(Ordering::SeqCst)
@@ -625,6 +660,7 @@ impl PylonVmmState {
     /// §3.2). Returns whether it was managed.
     pub(crate) fn set_unmanaged(&self) -> bool {
         let was_managed = !self.unmanaged.swap(true, Ordering::SeqCst);
+        self.set_engine_doorbell(None);
         for vcpu_id in 0..self.max_vcpus {
             if let (Some(slot), Some(host)) = (self.vcpu_slot(vcpu_id), self.host_slot(vcpu_id)) {
                 host.revoke_requested.store(0, Ordering::Release);
@@ -732,15 +768,29 @@ impl PylonVmmState {
             .map_err(Error::DaemonRegister)?;
         // The reply ends with a newline, or, from `pylond` 0.0.8, when it closes the
         // connection. Read a byte at a time: nothing follows it over a session.
+        // From `pylond` 0.0.11, the reply's first byte carries the engine doorbell
+        // (`spec/11-adaptive-engine.md` §3.5).
         let mut reply = Vec::new();
         let mut byte = [0u8; 1];
+        let mut doorbell = None;
         loop {
-            match (&stream).read(&mut byte) {
-                Ok(0) => break,
-                Ok(_) if byte[0] == b'\n' => break,
-                Ok(_) => reply.push(byte[0]),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(Error::DaemonRegister(e)),
+            match stream.recv_with_fd(&mut byte) {
+                Ok((n, fd)) => {
+                    if fd.is_some() {
+                        doorbell = fd;
+                    }
+                    match n {
+                        0 => break,
+                        _ if byte[0] == b'\n' => break,
+                        _ => reply.push(byte[0]),
+                    }
+                }
+                Err(e) if e.errno() == libc::EINTR => continue,
+                Err(e) => {
+                    return Err(Error::DaemonRegister(io::Error::from_raw_os_error(
+                        e.errno(),
+                    )));
+                }
             }
         }
         let reply: DaemonRegistrationReply = serde_json::from_slice(&reply)
@@ -748,6 +798,7 @@ impl PylonVmmState {
         if !reply.accepted {
             return Err(Error::DaemonRejected(reply.message));
         }
+        self.set_engine_doorbell(doorbell);
         if !reply.session {
             return Ok(None);
         }
@@ -912,6 +963,7 @@ impl PylonVmmState {
         }
         host.state.store(VCPU_STATE_RUNNING, Ordering::Release);
         slot.state.store(VCPU_STATE_RUNNING, Ordering::Release);
+        self.notify_engine();
     }
 
     /// Counts a `KVM_RUN` entry or return of `vcpu_id`'s thread in `kvm_run_seq`, which is odd
@@ -1016,6 +1068,7 @@ impl PylonVmmState {
             slot.park_timer_deadline_tsc.store(0, Ordering::Relaxed);
             host.state.store(VCPU_STATE_RUNNING, Ordering::Release);
             slot.state.store(VCPU_STATE_RUNNING, Ordering::Release);
+            self.notify_engine();
             return true;
         }
 
@@ -1070,6 +1123,7 @@ impl PylonVmmState {
         slot.park_timer_deadline_tsc.store(timer, Ordering::Relaxed);
         host.state.store(VCPU_STATE_PARKED, Ordering::Release);
         slot.state.store(VCPU_STATE_PARKED, Ordering::Release);
+        self.notify_engine();
 
         if self.config.park == PylonPark::Kvm {
             parked_in_kvm.store(true, Ordering::Relaxed);
@@ -1086,6 +1140,7 @@ impl PylonVmmState {
         if !self.shutting_down.load(Ordering::Acquire) {
             host.state.store(VCPU_STATE_RUNNING, Ordering::Release);
             slot.state.store(VCPU_STATE_RUNNING, Ordering::Release);
+            self.notify_engine();
         }
 
         true
@@ -1884,6 +1939,39 @@ mod tests {
         state.set_managed();
         state.on_vcpu_thread_start(0, || None);
         state
+    }
+
+    /// The VMM rings `pylond`'s engine doorbell after publishing a vCPU state, and only while
+    /// the engine says it may be asleep (`spec/11-adaptive-engine.md` §3.5).
+    #[test]
+    fn test_state_changes_ring_the_engine_doorbell_only_while_it_waits() {
+        let state = running_vcpu0_state_parking_in_kvm();
+        let evt = EventFd::new(libc::EFD_NONBLOCK).unwrap();
+        // SAFETY: `dup` returns a new descriptor for the same eventfd, owned by the `File`.
+        let doorbell = unsafe { File::from_raw_fd(libc::dup(evt.as_raw_fd())) };
+        state.set_engine_doorbell(Some(doorbell));
+        let waiting = &state.host_page().header.engine_waiting;
+        let park = || {
+            request_park(&state, 0, 0);
+            assert!(state.check_and_park_vcpu(0, || None, |_| true));
+        };
+
+        // The engine is sweeping: no ring.
+        park();
+        evt.read().unwrap_err();
+
+        // The engine may sleep: the next published state rings, once.
+        state.wake_vcpu(0).unwrap();
+        waiting.store(1, Ordering::Relaxed);
+        assert!(state.check_and_park_vcpu(0, || None, |_| true));
+        assert_eq!(evt.read().unwrap(), 1);
+        park();
+        assert_eq!(evt.read().unwrap(), 1);
+
+        // Unmanaged, the VMM drops the doorbell.
+        state.set_unmanaged();
+        state.on_vcpu_thread_start(1, || None);
+        evt.read().unwrap_err();
     }
 
     #[test]

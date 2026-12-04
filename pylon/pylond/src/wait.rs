@@ -6,7 +6,7 @@
 //! How the adaptive engine sleeps between sweeps, and the settings that let it wake quickly
 //! (`spec/11-adaptive-engine.md` §3.2, §3.9).
 
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::{fs, io, ptr};
 
@@ -32,6 +32,72 @@ impl EngineSleeper {
         // SAFETY: `fd` is a new descriptor that nothing else owns.
         let epoll = unsafe { OwnedFd::from_raw_fd(fd) };
         Ok(Self { epoll })
+    }
+
+    /// Adds `fd`, an `eventfd`, to the set.
+    pub fn add(&self, fd: BorrowedFd<'_>) -> io::Result<()> {
+        let mut event = libc::epoll_event {
+            events: libc::EPOLLIN as u32,
+            u64: fd.as_raw_fd() as u64,
+        };
+        // SAFETY: `event` is valid for the call, and `fd` is open.
+        let rc = unsafe {
+            libc::epoll_ctl(
+                self.epoll.as_raw_fd(),
+                libc::EPOLL_CTL_ADD,
+                fd.as_raw_fd(),
+                &raw mut event,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Removes `fd` from the set. The kernel already removed it if it was closed since.
+    pub fn remove(&self, fd: RawFd) {
+        // SAFETY: `EPOLL_CTL_DEL` ignores the event pointer, which may be null.
+        unsafe {
+            libc::epoll_ctl(
+                self.epoll.as_raw_fd(),
+                libc::EPOLL_CTL_DEL,
+                fd,
+                ptr::null_mut(),
+            );
+        }
+    }
+
+    /// Resets every readable `eventfd` in the set and returns how many there were.
+    pub fn drain(&self) -> usize {
+        const BATCH: usize = 64;
+        let mut events = [libc::epoll_event { events: 0, u64: 0 }; BATCH];
+        let mut drained = 0;
+        loop {
+            // SAFETY: `events` holds `BATCH` entries; a zero timeout doesn't block.
+            let n = unsafe {
+                libc::epoll_wait(self.epoll.as_raw_fd(), events.as_mut_ptr(), BATCH as i32, 0)
+            };
+            if n <= 0 {
+                return drained;
+            }
+            for event in &events[..n as usize] {
+                let mut count = 0u64;
+                // SAFETY: the event's data is a descriptor in the set, and `count` is 8
+                // writable bytes. A descriptor closed since only fails the read.
+                unsafe {
+                    libc::read(
+                        event.u64 as RawFd,
+                        (&raw mut count).cast::<libc::c_void>(),
+                        size_of::<u64>(),
+                    );
+                }
+            }
+            drained += n as usize;
+            if (n as usize) < BATCH {
+                return drained;
+            }
+        }
     }
 
     /// Sleeps for up to `nanos` nanoseconds, or until a descriptor in the set is readable.
@@ -109,9 +175,27 @@ pub fn set_min_timer_slack() -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::fd::AsFd;
     use std::time::Instant;
 
     use super::*;
+
+    #[test]
+    fn a_rung_doorbell_ends_the_sleep_and_is_drained() {
+        let sleeper = EngineSleeper::new().unwrap();
+        let doorbell = crate::create_eventfd().unwrap();
+        sleeper.add(doorbell.as_fd()).unwrap();
+        assert!(!sleeper.sleep(1_000));
+        crate::write_eventfd(doorbell.as_raw_fd()).unwrap();
+        let start = Instant::now();
+        assert!(sleeper.sleep(10_000_000_000));
+        assert!(start.elapsed().as_secs() < 5);
+        assert_eq!(sleeper.drain(), 1);
+        assert!(!sleeper.sleep(1_000));
+        sleeper.remove(doorbell.as_raw_fd());
+        crate::write_eventfd(doorbell.as_raw_fd()).unwrap();
+        assert!(!sleeper.sleep(1_000));
+    }
 
     #[test]
     fn an_empty_sleeper_sleeps_for_its_timeout() {
