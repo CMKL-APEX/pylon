@@ -17,6 +17,8 @@
 //             every step wakes a thread, often on another vCPU.
 //   pingpong  two threads pass a byte back and forth every millisecond;
 //             the round-trip time is the result.
+//   idle      does nothing for the run: what the host spends on VMs that
+//             are registered but idle.
 //
 // Build it static so it runs in any guest:
 //   cc -O2 -static -pthread -o pylon-overcommit-load workload.c
@@ -216,7 +218,7 @@ static void start_pair(struct pair *p, int id, pthread_t *a, pthread_t *b)
 static void usage(const char *prog)
 {
     fprintf(stderr,
-            "Usage: %s count|spinlock|barrier|pipes|pingpong [--threads N] [--seconds S]\n"
+            "Usage: %s count|spinlock|barrier|pipes|pingpong|idle [--threads N] [--seconds S]\n"
             "       [--warmup S] [--report S]\n"
             "--threads is the number of pairs for pipes; pingpong uses one pair.\n",
             prog);
@@ -247,6 +249,12 @@ int main(int argc, char **argv)
     if (threads < 1 || threads > MAX_THREADS / 2 || warmup >= seconds || report < 1)
         usage(argv[0]);
 
+    if (!strcmp(mode, "idle")) {
+        sleep((unsigned int)seconds);
+        printf("idle result window_s=%d\n", seconds - warmup);
+        fflush(stdout);
+        return 0;
+    }
     if (!strcmp(mode, "count"))
         fn = count_thread;
     else if (!strcmp(mode, "spinlock"))

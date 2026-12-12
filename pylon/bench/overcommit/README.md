@@ -35,6 +35,7 @@ it separates what the split does from what Pylon's mechanism does.
 | `barrier` | `barrier`, 4 threads | the same | Pylon faster, if a thread descheduled for a host time slice stalls the round. |
 | `pipes` | `pipes`, 4 pairs | the same | Not known: every step wakes a thread, often on another vCPU. |
 | `noisy` | `pingpong` | `count`, 4 threads | Not known: VM 1's round-trip time next to a VM that wants every CPU. |
+| `idle` | `idle` | the same | Nothing to compare: what the host spends on two VMs that are registered but idle, such as the engine CPU's busy time. |
 
 The loads are in `workload.c`; each runs 150 s and measures from 40 s on.
 The spinning loads don't fall back to sleeping, so they show the worst

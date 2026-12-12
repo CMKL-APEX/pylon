@@ -34,6 +34,7 @@ ALL_SCENARIOS=(
     "barrier|barrier --threads 4|barrier --threads 4"
     "pipes|pipes --threads 4|pipes --threads 4"
     "noisy|pingpong|count --threads 4"
+    "idle|idle|idle"
 )
 
 OUT=${OUT:-results}
