@@ -76,6 +76,9 @@ pub struct EngineCounters {
     wakeups: [AtomicU64; WakeReason::ALL.len()],
     /// How late the engine woke against the time it asked for, in microseconds.
     pub wake_latency: LatencyHistogram,
+    /// Time from the earliest `scx_pylon` record that woke the engine to the end of its sleep,
+    /// in microseconds (spec 11 §6, V3).
+    pub event_latency: LatencyHistogram,
 }
 
 impl EngineCounters {

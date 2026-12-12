@@ -194,12 +194,20 @@ struct {
 } pylon_engine SEC(".maps");
 
 /*
- * Woken vCPUs, for a sleeping engine: one record, the VM slot in the high 16
- * bits and the vCPU in the low ones, each time a vCPU's woken bit goes from 0
- * to 1 while `waiting` is set. The record's wake-up ends the engine's sleep;
- * the engine then reads the woken masks themselves, so a full ring loses
- * nothing.
+ * Woken vCPUs, for a sleeping engine: one `struct pylon_engine_event` each
+ * time a vCPU's woken bit goes from 0 to 1 while `waiting` is set. The
+ * record's wake-up ends the engine's sleep; the engine then reads the woken
+ * masks themselves, so a full ring loses nothing. The time lets the engine
+ * measure how long it took to wake.
  */
+struct pylon_engine_event {
+    /* bpf_ktime_get_ns(): CLOCK_MONOTONIC. */
+    __u64 time_ns;
+    /* The VM slot in the high 16 bits, the vCPU in the low ones. */
+    __u32 vcpu;
+    __u32 _pad;
+};
+
 struct {
     __uint(type, BPF_MAP_TYPE_RINGBUF);
     __uint(max_entries, 4096);
@@ -461,7 +469,10 @@ static __always_inline void notify_engine(const struct pylon_task_ctx *tctx)
     if (!engine || !*(volatile __u32 *)&engine->waiting) {
         return;
     }
-    __u32 record = ((__u32)tctx->slot << 16) | tctx->vcpu;
+    struct pylon_engine_event record = {
+        .time_ns = bpf_ktime_get_ns(),
+        .vcpu = ((__u32)tctx->slot << 16) | tctx->vcpu,
+    };
     bpf_ringbuf_output(&pylon_engine_events, &record, sizeof(record), BPF_RB_FORCE_WAKEUP);
 }
 

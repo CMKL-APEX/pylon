@@ -319,7 +319,11 @@ sweep, is measured (§6). If it is too long on a host, raising
   tests with a fake clock).
 - **V3. Wake latency.** On bare metal, the time from a deadline, a
   doorbell or a BPF record to the start of the sweep: p50 and p99.
-  Target: p99 under 10 µs with the resume latency limited.
+  Target: p99 under 10 µs with the resume latency limited. Measured by
+  `pylon_engine_wake_latency_microseconds` for deadlines and
+  `pylon_engine_event_latency_microseconds` for `scx_pylon` records,
+  which carry `bpf_ktime_get_ns()`. A doorbell takes the same path in
+  the kernel (an `epoll` wake-up of the engine thread) and isn't timed.
 - **V4. Cost.** The overcommit suite, `poll` against `adaptive`:
   - work per second within 1% on every scenario;
   - `noisy`'s p50 and p99 within 5%;

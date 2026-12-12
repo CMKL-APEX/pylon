@@ -9,7 +9,8 @@ use std::mem::{offset_of, size_of};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::path::Path;
 use std::result::Result as StdResult;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::{fmt, io};
 
 use libbpf_rs::{
@@ -58,7 +59,22 @@ pub const ENGINE_MAP_BYTES: usize = 2 * size_of::<u32>();
 pub struct EngineEvents {
     ring: RingBuffer<'static>,
     waiting: MmapMut,
+    /// The earliest `time_ns` among the records consumed since the last `drain`, or
+    /// `u64::MAX`.
+    earliest_ns: Arc<AtomicU64>,
 }
+
+/// What `EngineEvents::drain` consumed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct EngineEventsDrained {
+    /// Records consumed.
+    pub records: usize,
+    /// The earliest record's time, in `CLOCK_MONOTONIC` nanoseconds, if there was one.
+    pub earliest_ns: Option<u64>,
+}
+
+/// Byte offset of `time_ns` in a `pylon_engine_events` record, and its size.
+const ENGINE_EVENT_TIME: (usize, usize) = (0, size_of::<u64>());
 
 impl EngineEvents {
     /// The descriptor that becomes readable when records arrive.
@@ -67,9 +83,14 @@ impl EngineEvents {
         unsafe { BorrowedFd::borrow_raw(self.ring.epoll_fd()) }
     }
 
-    /// Consumes every record, and returns how many there were.
-    pub fn drain(&self) -> usize {
-        usize::try_from(self.ring.consume_raw()).unwrap_or(0)
+    /// Consumes every record, and returns how many there were and the earliest one's time.
+    pub fn drain(&self) -> EngineEventsDrained {
+        let records = usize::try_from(self.ring.consume_raw()).unwrap_or(0);
+        let earliest = self.earliest_ns.swap(u64::MAX, Ordering::Relaxed);
+        EngineEventsDrained {
+            records,
+            earliest_ns: (earliest != u64::MAX).then_some(earliest),
+        }
     }
 
     /// Tells `scx_pylon` whether the engine may be asleep.
@@ -809,12 +830,26 @@ impl ScxPylonUserspace {
                 .map_err(Error::Io)?
         };
         let events = find(ENGINE_EVENTS_MAP_NAME)?;
+        let earliest_ns = Arc::new(AtomicU64::new(u64::MAX));
+        let earliest = Arc::clone(&earliest_ns);
         let mut builder = RingBufferBuilder::new();
         builder
-            .add(&events, |_record: &[u8]| 0)
+            .add(&events, move |record: &[u8]| {
+                let (at, len) = ENGINE_EVENT_TIME;
+                if let Some(bytes) = record.get(at..at + len)
+                    && let Ok(bytes) = <[u8; 8]>::try_from(bytes)
+                {
+                    earliest.fetch_min(u64::from_ne_bytes(bytes), Ordering::Relaxed);
+                }
+                0
+            })
             .map_err(Error::Bpf)?;
         let ring = builder.build().map_err(Error::Bpf)?;
-        Ok(EngineEvents { ring, waiting })
+        Ok(EngineEvents {
+            ring,
+            waiting,
+            earliest_ns,
+        })
     }
 
     /// Consumes the loader handle and returns the `PcpuOwnerMap`, the struct_ops

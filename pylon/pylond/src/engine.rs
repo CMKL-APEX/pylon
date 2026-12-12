@@ -21,9 +21,9 @@ use pylon_abi::clock::{architectural_counter_khz, read_counter};
 use pylon_abi::{
     MAX_VCPUS, PCPU_UNASSIGNED, PylonHostVcpuSlot, VCPU_STATE_PARKED, VCPU_STATE_RUNNING,
 };
-use scx_pylon::{EngineEvents, PcpuOwnerFlags};
+use scx_pylon::{EngineEvents, EngineEventsDrained, PcpuOwnerFlags};
 
-use crate::wait::{self, Drained, EngineSleeper, ResumeLatencyLimit};
+use crate::wait::{self, Drained, EngineSleeper, ResumeLatencyLimit, monotonic_ns};
 use crate::{
     CoreState, EngineCounters, Error, MAX_PCPUS, MAX_VM_SLOTS, PcpuOwnerTable, VM_SLOT_NONE,
     VmHandle, VmSnapshot, VmVcpusTable, WakeReason, WriteWatch, pin_current_thread_to_core,
@@ -796,14 +796,23 @@ impl MatrixEngine {
                         .sleeper
                         .sleep(cycles_to_ns(until_tsc.saturating_sub(sweep_end), khz));
                     let woke_tsc = read_tsc();
+                    let woke_ns = monotonic_ns();
                     let slept = cycles_to_ns(woke_tsc.saturating_sub(sweep_end), khz);
                     let drained = if rung {
                         adaptive.sleeper.drain()
                     } else {
                         Drained::default()
                     };
-                    let woken =
-                        drained.other && self.engine_events.as_ref().is_some_and(|e| e.drain() > 0);
+                    let events = match &self.engine_events {
+                        Some(events) if drained.other => events.drain(),
+                        _ => EngineEventsDrained::default(),
+                    };
+                    if let Some(sent_ns) = events.earliest_ns {
+                        self.counters
+                            .event_latency
+                            .record(woke_ns.saturating_sub(sent_ns) / 1000);
+                    }
+                    let woken = events.records > 0;
                     if drained.doorbells > 0 {
                         self.counters
                             .record_sleep(slept, WakeReason::Doorbell, None);

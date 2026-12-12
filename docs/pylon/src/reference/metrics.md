@@ -29,6 +29,7 @@ These metrics describe `pylond`'s engine itself and have no `vm_id` label:
 | `pylon_engine_sleep_seconds_total` | counter | Time the engine spent asleep (`--engine-mode adaptive`; 0 when polling). |
 | `pylon_engine_wakeups_total` | counter | Times the adaptive engine woke from a sleep. Label `reason`: `deadline`, a time it computed in its last sweep; `fallback`, `--engine-fallback-us` after its last sweep; `doorbell`, a VMM that published a vCPU state while the engine slept; `bpf`, `scx_pylon` reporting a parked vCPU that KVM woke. |
 | `pylon_engine_wake_latency_microseconds` | histogram | How late the adaptive engine woke against the time it asked for, for `deadline` and `fallback` wake-ups. Same buckets as the VM histograms. |
+| `pylon_engine_event_latency_microseconds` | histogram | Time from the `scx_pylon` record that woke the adaptive engine (for a woken vCPU) to the end of its sleep, from the earliest record when several arrive. Same buckets. Doorbell wake-ups take the same path in the kernel and aren't timed. |
 
 Their rates give the engine's busy fraction and its mean sweep cost:
 `rate(pylon_engine_busy_seconds_total[1m])` and

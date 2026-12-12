@@ -145,6 +145,20 @@ impl EngineSleeper {
     }
 }
 
+/// `CLOCK_MONOTONIC` in nanoseconds: the clock of `bpf_ktime_get_ns`, which stamps
+/// `scx_pylon`'s records.
+pub fn monotonic_ns() -> u64 {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `now` is valid for the call; `CLOCK_MONOTONIC` always exists.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut now) };
+    (now.tv_sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(now.tv_nsec as u64)
+}
+
 /// Limits how long the engine's CPU may take to leave an idle state, through its PM QoS
 /// resume latency, and restores the old limit when dropped.
 #[derive(Debug)]
