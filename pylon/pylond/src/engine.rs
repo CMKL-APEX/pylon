@@ -346,6 +346,10 @@ pub struct MatrixEngine {
     /// The assigned vCPU's `yield_count` when its core was assigned: a higher count means the
     /// VMM has parked it since, so the core can be reclaimed.
     assigned_yield_count: [u64; MAX_PCPUS],
+    /// Whether the assigned vCPU was `RUNNING` when its core was assigned, so it wasn't woken.
+    /// Seen `PARKED` since, it parked even if `yield_count` didn't move from
+    /// `assigned_yield_count`: the VMM may have bumped the count before the engine read it.
+    assigned_running: [bool; MAX_PCPUS],
     /// TSC at which a `Revoking` core's revocation was requested (0 if none).
     revoke_requested_tsc: [u64; MAX_PCPUS],
     /// TSC at which the donor was last signalled after its deadline passed (0 if not yet).
@@ -432,6 +436,7 @@ impl MatrixEngine {
             eval_buf: [VmDemandEval::EMPTY; MAX_TRACKED_VMS],
             core_last_metered_tsc: [0; MAX_PCPUS],
             assigned_yield_count: [0; MAX_PCPUS],
+            assigned_running: [false; MAX_PCPUS],
             revoke_requested_tsc: [0; MAX_PCPUS],
             revoke_signalled_tsc: [0; MAX_PCPUS],
             revoke_first_signal_tsc: [0; MAX_PCPUS],
@@ -737,6 +742,7 @@ impl MatrixEngine {
         let _ = self.pcpu_owners.kick(pcpu);
         self.assigned_tsc[pcpu] = now_tsc;
         self.assigned_yield_count[pcpu] = host.yield_count.load(Ordering::Acquire);
+        self.assigned_running[pcpu] = running;
         vm.set_assigned_pcpu(vcpu as usize, pcpu as u8);
         if !running {
             let _ = self.write_vm_fd(vm, || vm.wake_vcpu(vcpu as usize));
@@ -865,10 +871,14 @@ impl MatrixEngine {
             {
                 let slot = &vm.host_page().vcpus[vcpu as usize];
                 // The VMM bumps `yield_count` before publishing `PARKED`, so a parked vCPU
-                // whose count moved has given the core back since it was assigned.
+                // whose count moved has given the core back since it was assigned. So has one
+                // that was running then: it wasn't woken, and its park may have bumped the
+                // count before the assignment read it.
                 if slot.state.load(Ordering::Acquire) == VCPU_STATE_PARKED
                     && slot.revoke_requested.load(Ordering::Acquire) == 0
-                    && slot.yield_count.load(Ordering::Acquire) != self.assigned_yield_count[pcpu]
+                    && (self.assigned_running[pcpu]
+                        || slot.yield_count.load(Ordering::Acquire)
+                            != self.assigned_yield_count[pcpu])
                 {
                     let last_tsc = self.core_last_metered_tsc[pcpu];
                     if last_tsc > 0 && now_tsc > last_tsc {
