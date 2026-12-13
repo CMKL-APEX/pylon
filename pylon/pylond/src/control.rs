@@ -28,7 +28,7 @@ use tokio::time::{Duration, Instant, MissedTickBehavior, interval, sleep, timeou
 use crate::{
     EngineCounters, Error, LATENCY_BUCKETS_US, LatencyHistogram, MAX_VM_SLOTS, VM_SLOT_NONE,
     VcpuThread, VmHandle, VmPolicyUpdateRequest, VmPolicyUpdateResponse, VmRegistrationRequest,
-    VmRegistrationResponse, VmSnapshot, VmStats, VmStatsRequest, VmStatsResponse,
+    VmRegistrationResponse, VmSnapshot, VmStats, VmStatsRequest, VmStatsResponse, WakeReason,
     pin_current_thread_to_core,
 };
 
@@ -858,6 +858,24 @@ pub async fn run_prometheus_server(
                         body.push_str("# HELP pylon_engine_sweeps_total Sweeps the engine ran\n");
                         body.push_str("# TYPE pylon_engine_sweeps_total counter\n");
                         body.push_str(&format!("pylon_engine_sweeps_total {}\n", engine.sweeps()));
+                        body.push_str("# HELP pylon_engine_sleep_seconds_total Time the adaptive engine spent asleep\n");
+                        body.push_str("# TYPE pylon_engine_sleep_seconds_total counter\n");
+                        body.push_str(&format!("pylon_engine_sleep_seconds_total {:.6}\n", engine.sleep_ns() as f64 / 1e9));
+                        body.push_str("# HELP pylon_engine_wakeups_total Times the adaptive engine woke, by reason\n");
+                        body.push_str("# TYPE pylon_engine_wakeups_total counter\n");
+                        for reason in WakeReason::ALL {
+                            body.push_str(&format!("pylon_engine_wakeups_total{{reason=\"{}\"}} {}\n", reason.label(), engine.wakeups(reason)));
+                        }
+                        body.push_str("# HELP pylon_engine_wake_latency_microseconds How late the adaptive engine woke against the time it asked for\n");
+                        body.push_str("# TYPE pylon_engine_wake_latency_microseconds histogram\n");
+                        let wake = &engine.wake_latency;
+                        let cumulative = wake.cumulative_buckets();
+                        for (le, count) in LATENCY_BUCKETS_US.iter().zip(cumulative.iter()) {
+                            body.push_str(&format!("pylon_engine_wake_latency_microseconds_bucket{{le=\"{le}\"}} {count}\n"));
+                        }
+                        body.push_str(&format!("pylon_engine_wake_latency_microseconds_bucket{{le=\"+Inf\"}} {}\n", cumulative[LATENCY_BUCKETS_US.len()]));
+                        body.push_str(&format!("pylon_engine_wake_latency_microseconds_sum {}\n", wake.sum_us()));
+                        body.push_str(&format!("pylon_engine_wake_latency_microseconds_count {}\n", wake.count()));
 
                         let vms = snapshot.load();
                         for vm in vms.iter() {
