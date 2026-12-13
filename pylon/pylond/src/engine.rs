@@ -101,7 +101,7 @@ pub const SWEEP_INTERVAL_NS: u64 = 333;
 
 /// Default for `--engine-fallback-us`: the longest the adaptive engine sleeps after a sweep
 /// (spec 11 §3.4).
-pub const DEFAULT_FALLBACK_US: u64 = 50;
+pub const DEFAULT_FALLBACK_US: u64 = 500;
 
 /// Default for `--engine-spin-us`: the adaptive engine doesn't sleep for less (spec 11 §3.2).
 pub const DEFAULT_SPIN_US: u64 = 20;

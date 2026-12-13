@@ -122,7 +122,7 @@ the metrics exporter reads them at most once a second.
   engine goes back to SWEEP. This closes the race with a writer that
   changed an input just before the announcement (§3.8).
 - **SLEEP.** One wait, until the earliest of: the next deadline, the
-  fallback (default 50 µs after the last sweep), or a readable
+  fallback (default 500 µs after the last sweep), or a readable
   descriptor (VMM doorbells, the BPF ring buffer). Then it sweeps and
   plans again; the announcement stays until it goes back to SWEEP
   (§3.8).
@@ -169,13 +169,26 @@ test (§7, A1) checks that none is missed.
 
 ### 3.4 The fallback sweep
 
-The engine never sleeps longer than `fallback_us` (default 50 µs) past
-its last sweep. That bounds the delay for everything no event
+The engine never sleeps longer than `fallback_us` (default 500 µs)
+past its last sweep. That bounds the delay for everything no event
 covers. Guest telemetry is the main input left: the guest agent
-reports every 50 ms by default and 1 ms at its fastest, so 50 µs adds
-at most 5% to the agent's own delay. At 50 µs the engine sweeps 20,000
-times a second. A sweep cost 2.3 µs nested and should cost under 1 µs
-on bare metal (not yet measured): about 2% to 5% of a CPU.
+reports every 50 ms by default and 1 ms at its fastest, so 500 µs adds
+1% to the agent's default delay and up to half of its fastest one.
+
+The default was 50 µs until A5. At 50 µs the engine sweeps 20,000
+times a second whether anything happens or not; on bare metal the
+fallback was 99% of its wake-ups and kept it busy 4% of the time with
+the VMs idle, against a 2% target (V5). Once the doorbell and
+`scx_pylon` cover the events, a longer fallback costs little:
+
+| Fallback | `pylond` CPUs, idle / under load | Worst throughput against `poll` |
+|---|---|---|
+| 50 µs | 0.17 / 0.20 | 99.5% |
+| 500 µs | 0.03 / 0.05 | 99.7% |
+| 1000 µs | 0.02 / 0.05 | 95.2% (`noisy`) |
+
+1000 µs saves almost nothing more and loses throughput where vCPUs
+wake often.
 
 ### 3.5 VMM doorbell
 
@@ -272,7 +285,7 @@ sweep, is measured (§6). If it is too long on a host, raising
   unchanged.
 - New options:
   - `--engine-mode poll|adaptive` (default `poll`);
-  - `--engine-fallback-us` (default 50);
+  - `--engine-fallback-us` (default 500);
   - `--engine-spin-us` (default 20);
   - `--engine-resume-latency-us` (default 10; 0 leaves it alone).
 - Plane 1 creates each VM's doorbell and attaches it to the
@@ -303,7 +316,7 @@ sweep, is measured (§6). If it is too long on a host, raising
 
 - **Older VMM, newer `pylond`.** The VMM never takes the doorbell: a
   core given back or an unassigned `RUNNING` is noticed by the fallback
-  sweep, within 50 µs. The VM works.
+  sweep, within `fallback_us` (500 µs). The VM works.
 - **Newer VMM, older `pylond`.** No doorbell arrives and
   `engine_waiting` stays 0: the VMM never rings.
 - **Older `scx_pylon`.** It can't be: `pylond` loads its own.
@@ -358,6 +371,20 @@ New metrics, in both modes:
 should be measured again once #54 lands: shorter handoffs make the
 notice delay a larger share of each one, and `spin_us` or the events of
 §3.5 and §3.6 may need to cover more.
+
+**After A5 (x86_64), `poll` stays the default** and `adaptive` is
+opt-in, with a 500 µs fallback (§3.4). At 500 µs, on a 16-core host with
+SMT and `scx_pylon`:
+
+- V4: work per second is within 1% on every scenario. Handoff, wake
+  and park are within a few µs at p50.
+- V5: the engine is busy 0.6% of the time idle and 1–1.4% under load,
+  9.4% under `pipes`.
+- V3 misses: p99 is 12–28 µs late on deadlines and 14–23 µs
+  from a `scx_pylon` record, against 10 µs.
+- `noisy`'s p50 is bimodal, about 85 µs or about 190 µs per run.
+  `poll` reached the fast mode in 3 of 6 runs and `adaptive` at 500 µs
+  in none of 3. Until it is known why, `noisy`'s p50 doesn't hold.
 
 ## 9. Alternatives Considered
 
