@@ -18,9 +18,9 @@ use log::{info, warn};
 use memmap2::MmapMut;
 use pylond::control::{ControlPlane, run_prometheus_server};
 use pylond::engine::{
-    DEFAULT_ENGINE_CPU, DEFAULT_FALLBACK_US, DEFAULT_RESUME_LATENCY_US, DEFAULT_SPIN_US,
-    EngineMode, FORCE_HANDOFF_US, MatrixEngine, REVOKE_GRACE_PERIOD_US, calibrate_tsc_khz,
-    default_counter_khz,
+    DEFAULT_ENGINE_CPU, DEFAULT_FALLBACK_US, DEFAULT_LINGER_US, DEFAULT_RESUME_LATENCY_US,
+    DEFAULT_SPIN_US, EngineMode, FORCE_HANDOFF_US, MatrixEngine, REVOKE_GRACE_PERIOD_US,
+    calibrate_tsc_khz, default_counter_khz,
 };
 use pylond::{
     BLOCKED_WRITE_LIMIT, DEFAULT_SOCKET_PATH, EngineCounters, MAX_PCPUS, PcpuOwnerTable,
@@ -77,6 +77,11 @@ struct CliArgs {
     /// sweeping when its next wake-up is closer. Must be less than `--engine-fallback-us`.
     #[arg(long, default_value_t = DEFAULT_SPIN_US, value_parser = clap::value_parser!(u64).range(0..=100_000))]
     engine_spin_us: u64,
+
+    /// With `--engine-mode adaptive`, how long the engine keeps sweeping after a handoff or a
+    /// wake-up by a VMM or `scx_pylon`, in microseconds, to catch the next one at polling speed.
+    #[arg(long, default_value_t = DEFAULT_LINGER_US, value_parser = clap::value_parser!(u64).range(0..=100_000))]
+    engine_linger_us: u64,
 
     /// With `--engine-mode adaptive`, the limit on how long the engine CPU takes to leave an
     /// idle state, in microseconds, set while `pylond` runs; 0 leaves it alone.
@@ -148,6 +153,7 @@ fn engine_mode(args: &CliArgs) -> result::Result<EngineMode, String> {
         EngineModeArg::Adaptive => Ok(EngineMode::Adaptive {
             fallback_us: args.engine_fallback_us,
             spin_us: args.engine_spin_us,
+            linger_us: args.engine_linger_us,
             resume_latency_us: args.engine_resume_latency_us,
         }),
     }
@@ -364,7 +370,7 @@ fn main() -> Result<()> {
     // give two VMs sibling threads of one core.
     let smt_ring = scx.as_ref().map(|_| scx_pylon::host_smt_ring());
 
-    let (pcpu_owners, vcpu_domains, vm_vcpus, _scx_handle) = if let Some(scx) = scx {
+    let (pcpu_owners, vcpu_domains, vm_vcpus, engine_events, _scx_handle) = if let Some(scx) = scx {
         // Plane 1 lists registered vCPU threads here, so scx_pylon isolates them before they
         // own a pCPU.
         let vcpu_domains = scx
@@ -379,6 +385,14 @@ fn main() -> Result<()> {
         let kick = scx
             .owner_kick()
             .context("failed to open scx_pylon's owner kick")?;
+        // The adaptive engine waits on these for woken vCPUs (spec 11 §3.6).
+        let events = match scx.engine_events() {
+            Ok(events) => Some(events),
+            Err(err) => {
+                warn!("scx_pylon's engine events are unavailable: {err}");
+                None
+            }
+        };
         let (owner_map, link, guard_links, obj) = scx.into_parts();
         info!("scx_pylon attached successfully; kernel sched_ext is active");
         let table = PcpuOwnerTable::from_mmap(owner_map.into_mmap())
@@ -388,6 +402,7 @@ fn main() -> Result<()> {
             Arc::new(table),
             Some(vcpu_domains),
             Arc::new(vm_vcpus),
+            events,
             Some((link, guard_links, obj)),
         )
     } else if let Some(ref path) = args.pcpu_map_file {
@@ -403,12 +418,14 @@ fn main() -> Result<()> {
             None,
             Arc::new(VmVcpusTable::new_in_memory()),
             None,
+            None,
         )
     } else {
         (
             Arc::new(PcpuOwnerTable::new_in_memory()),
             None,
             Arc::new(VmVcpusTable::new_in_memory()),
+            None,
             None,
         )
     };
@@ -452,6 +469,9 @@ fn main() -> Result<()> {
             engine.set_engine_cpu(engine_cpu);
             engine.set_revocation_timing(revoke_grace_us, force_handoff_us);
             engine.set_mode(engine_mode);
+            if let Some(events) = engine_events {
+                engine = engine.with_engine_events(events);
+            }
             if let Some(tsc_khz) = host_tsc_khz {
                 engine.set_host_tsc_khz(tsc_khz);
             }
@@ -535,6 +555,21 @@ mod tests {
             Ok(EngineMode::Adaptive {
                 fallback_us: DEFAULT_FALLBACK_US,
                 spin_us: DEFAULT_SPIN_US,
+                linger_us: DEFAULT_LINGER_US,
+                resume_latency_us: DEFAULT_RESUME_LATENCY_US,
+            })
+        );
+        assert_eq!(
+            engine_mode(&args(&[
+                "--engine-mode",
+                "adaptive",
+                "--engine-linger-us",
+                "100"
+            ])),
+            Ok(EngineMode::Adaptive {
+                fallback_us: DEFAULT_FALLBACK_US,
+                spin_us: DEFAULT_SPIN_US,
+                linger_us: 100,
                 resume_latency_us: DEFAULT_RESUME_LATENCY_US,
             })
         );

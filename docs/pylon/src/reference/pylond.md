@@ -3,7 +3,7 @@
 ```text
 pylond [--socket <path>] [--socket-group <group>] [--socket-mode <mode>]
        [--cores <list>] [--engine-cpu <cpu>] [--engine-mode <poll|adaptive>]
-       [--engine-fallback-us <µs>] [--engine-spin-us <µs>]
+       [--engine-fallback-us <µs>] [--engine-spin-us <µs>] [--engine-linger-us <µs>]
        [--engine-resume-latency-us <µs>] [--enable-scx | --no-scx]
        [--core-sched-guard <auto|on|off>] [--core-sched-deny <eperm|enodev|off>]
        [--pcpu-map-file <path>] [--metrics-port <port>] [--metrics-addr <addr>]
@@ -17,8 +17,9 @@ pylond [--socket <path>] [--socket-group <group>] [--socket-mode <mode>]
 | `--cores <list>` | `2-7` | Managed host CPUs: a comma-separated list of CPUs and ranges, such as `2-7` or `4-15,20-31`. Must not include 0 or the engine CPU, which `pylond` uses itself. |
 | `--engine-cpu <cpu>` | `1` | Host CPU the Plane 2 polling engine pins itself to. It busy-polls, so it should not be in `--cores`; `pylond` warns if it is. |
 | `--engine-mode <mode>` | `poll` | How the engine waits between sweeps. `poll` sweeps every 333 ns and keeps its CPU busy. `adaptive` sweeps while a handoff is in flight and otherwise sleeps until its next deadline, at most `--engine-fallback-us` after the last sweep ([spec 11](https://github.com/CMKL-APEX/pylon/blob/main/spec/11-adaptive-engine.md)). Experimental. |
-| `--engine-fallback-us <µs>` | `50` | With `adaptive`, the longest the engine sleeps after a sweep (1 to 100,000). Guest reports, and VMs giving cores back, are noticed within this long. |
+| `--engine-fallback-us <µs>` | `500` | With `adaptive`, the longest the engine sleeps after a sweep (1 to 100,000). Guest reports, and VMs giving cores back, are noticed within this long. |
 | `--engine-spin-us <µs>` | `20` | With `adaptive`, the shortest sleep: closer wake-ups are waited for by sweeping (0 to 100,000). Must be less than `--engine-fallback-us`. |
+| `--engine-linger-us <µs>` | `0` | With `adaptive`, how long the engine keeps sweeping after a handoff or a wake-up by a VMM or `scx_pylon` (0 to 100,000), so the next one is seen at polling speed. 200 suits latency-sensitive hosts: round trips as short as `poll` for about half its CPU ([spec 11 §3.10](https://github.com/CMKL-APEX/pylon/blob/main/spec/11-adaptive-engine.md)). |
 | `--engine-resume-latency-us <µs>` | `10` | With `adaptive`, the limit set on how long the engine CPU takes to leave an idle state, through its PM QoS resume latency, and restored on exit; `0` leaves it alone. In `adaptive` mode the engine thread also runs at `SCHED_FIFO` priority 1. |
 | `--enable-scx` | off | Attach `scx_pylon`, or exit with an error if it can't be attached. Conflicts with `--no-scx`. |
 | `--no-scx` | off | Never attach `scx_pylon`. |

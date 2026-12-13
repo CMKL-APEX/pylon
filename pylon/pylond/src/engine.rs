@@ -21,9 +21,9 @@ use pylon_abi::clock::{architectural_counter_khz, read_counter};
 use pylon_abi::{
     MAX_VCPUS, PCPU_UNASSIGNED, PylonHostVcpuSlot, VCPU_STATE_PARKED, VCPU_STATE_RUNNING,
 };
-use scx_pylon::PcpuOwnerFlags;
+use scx_pylon::{EngineEvents, EngineEventsDrained, PcpuOwnerFlags};
 
-use crate::wait::{self, EngineSleeper, ResumeLatencyLimit};
+use crate::wait::{self, Drained, EngineSleeper, ResumeLatencyLimit, monotonic_ns};
 use crate::{
     CoreState, EngineCounters, Error, MAX_PCPUS, MAX_VM_SLOTS, PcpuOwnerTable, VM_SLOT_NONE,
     VmHandle, VmSnapshot, VmVcpusTable, WakeReason, WriteWatch, pin_current_thread_to_core,
@@ -101,10 +101,14 @@ pub const SWEEP_INTERVAL_NS: u64 = 333;
 
 /// Default for `--engine-fallback-us`: the longest the adaptive engine sleeps after a sweep
 /// (spec 11 §3.4).
-pub const DEFAULT_FALLBACK_US: u64 = 50;
+pub const DEFAULT_FALLBACK_US: u64 = 500;
 
 /// Default for `--engine-spin-us`: the adaptive engine doesn't sleep for less (spec 11 §3.2).
 pub const DEFAULT_SPIN_US: u64 = 20;
+
+/// Default for `--engine-linger-us`: how long the adaptive engine keeps sweeping after a handoff
+/// or an event (spec 11 §3.2, Q2). 0 sleeps as soon as nothing is in flight.
+pub const DEFAULT_LINGER_US: u64 = 0;
 
 /// Default for `--engine-resume-latency-us`: the adaptive engine's CPU's idle exit latency
 /// limit (spec 11 §3.9).
@@ -116,11 +120,13 @@ pub enum EngineMode {
     /// Sweep every `SWEEP_INTERVAL_NS`, always.
     Poll,
     /// Sweep while a handoff is in flight; otherwise sleep until the next deadline, or for at
-    /// most `fallback_us` after the last sweep. Never sleep for less than `spin_us`. Limit the
-    /// CPU's resume latency to `resume_latency_us` while running, unless it is 0.
+    /// most `fallback_us` after the last sweep. Never sleep for less than `spin_us`, nor within
+    /// `linger_us` of a handoff in flight or a doorbell or `scx_pylon` wake-up. Limit the CPU's
+    /// resume latency to `resume_latency_us` while running, unless it is 0.
     Adaptive {
         fallback_us: u64,
         spin_us: u64,
+        linger_us: u64,
         resume_latency_us: u64,
     },
 }
@@ -136,6 +142,10 @@ struct Adaptive {
     sleeper: EngineSleeper,
     fallback_cycles: u64,
     spin_cycles: u64,
+    linger_cycles: u64,
+    /// The engine keeps sweeping until then: `linger_cycles` after the last sweep that found a
+    /// handoff in flight, or after the last wake-up by a doorbell or `scx_pylon`.
+    linger_until_tsc: u64,
     /// Restores the CPU's resume latency limit when the engine stops.
     _resume_limit: Option<ResumeLatencyLimit>,
 }
@@ -188,6 +198,17 @@ pub(crate) enum Wait {
     Sweep,
     /// Sleep until `until_tsc`.
     Sleep { until_tsc: u64, reason: WakeReason },
+}
+
+impl Wait {
+    /// Sweeps instead of sleeping before `linger_until_tsc`: one handoff or wake-up is often
+    /// followed by another within microseconds, such as a reply to the vCPU just woken.
+    pub(crate) fn linger(self, now_tsc: u64, linger_until_tsc: u64) -> Self {
+        match self {
+            Self::Sleep { .. } if now_tsc < linger_until_tsc => Self::Sweep,
+            wait => wait,
+        }
+    }
 }
 
 /// Default CPU the polling engine pins itself to.
@@ -509,6 +530,8 @@ pub struct MatrixEngine {
     counters: Arc<EngineCounters>,
     /// How the engine waits between sweeps.
     mode: EngineMode,
+    /// What `scx_pylon` wakes the adaptive engine with, if it is attached.
+    engine_events: Option<EngineEvents>,
     /// Bounds the engine's writes to VMs' `eventfd`s, if set.
     write_watch: Option<Arc<WriteWatch>>,
 }
@@ -559,6 +582,7 @@ impl MatrixEngine {
             next_deadline_tsc: u64::MAX,
             counters: Arc::new(EngineCounters::default()),
             mode: EngineMode::Poll,
+            engine_events: None,
             write_watch: None,
             host_tsc_khz: default_counter_khz(),
             has_timed_wait,
@@ -600,6 +624,13 @@ impl MatrixEngine {
     #[must_use]
     pub fn with_vm_vcpus(mut self, table: Arc<VmVcpusTable>) -> Self {
         self.vm_vcpus = table;
+        self
+    }
+
+    /// Waits on `events` from `scx_pylon` in adaptive mode (spec 11 §3.6).
+    #[must_use]
+    pub fn with_engine_events(mut self, events: EngineEvents) -> Self {
+        self.engine_events = Some(events);
         self
     }
 
@@ -763,12 +794,22 @@ impl MatrixEngine {
                 continue;
             };
             let (fallback, spin) = (adaptive.fallback_cycles, adaptive.spin_cycles);
+            if adaptive.linger_cycles > 0 && self.in_flight() {
+                adaptive.linger_until_tsc = end_tsc.saturating_add(adaptive.linger_cycles);
+            }
             let mut sweep_end = end_tsc;
-            let mut wait = self.plan_wait(now_tsc, end_tsc, fallback, spin);
+            let mut wait = self
+                .plan_wait(now_tsc, end_tsc, fallback, spin)
+                .linger(end_tsc, adaptive.linger_until_tsc);
             if matches!(wait, Wait::Sleep { .. }) && !adaptive.waiting {
                 // Announce the sleep, then sweep once more: a VMM that published a state
                 // before it saw the announcement is seen by this sweep (spec 11 §3.8).
                 self.set_waiting(adaptive, true);
+                // Records that came while the engine swept are acted on: drop them, so they
+                // don't wake it, and the next wake-up times only the records it slept through.
+                if let Some(events) = &self.engine_events {
+                    events.drain();
+                }
                 let arm_tsc = read_tsc();
                 sweep_end = self.timed_sweep(arm_tsc, &mut stats);
                 wait = self.plan_wait(arm_tsc, sweep_end, fallback, spin);
@@ -786,10 +827,31 @@ impl MatrixEngine {
                         .sleeper
                         .sleep(cycles_to_ns(until_tsc.saturating_sub(sweep_end), khz));
                     let woke_tsc = read_tsc();
+                    let woke_ns = monotonic_ns();
                     let slept = cycles_to_ns(woke_tsc.saturating_sub(sweep_end), khz);
-                    if rung && adaptive.sleeper.drain() > 0 {
+                    let drained = if rung {
+                        adaptive.sleeper.drain()
+                    } else {
+                        Drained::default()
+                    };
+                    let events = match &self.engine_events {
+                        Some(events) if drained.other => events.drain(),
+                        _ => EngineEventsDrained::default(),
+                    };
+                    if let Some(sent_ns) = events.earliest_ns {
+                        self.counters
+                            .event_latency
+                            .record(woke_ns.saturating_sub(sent_ns) / 1000);
+                    }
+                    let woken = events.records > 0;
+                    if drained.doorbells > 0 || woken {
+                        adaptive.linger_until_tsc = woke_tsc.saturating_add(adaptive.linger_cycles);
+                    }
+                    if drained.doorbells > 0 {
                         self.counters
                             .record_sleep(slept, WakeReason::Doorbell, None);
+                    } else if woken {
+                        self.counters.record_sleep(slept, WakeReason::Bpf, None);
                     } else {
                         let late = cycles_to_ns(woke_tsc.saturating_sub(until_tsc), khz) / 1000;
                         self.counters.record_sleep(slept, reason, Some(late));
@@ -854,6 +916,9 @@ impl MatrixEngine {
     /// full fence, so the sweeps after it see any state a VMM published before reading it.
     fn set_waiting(&self, adaptive: &mut Adaptive, waiting: bool) {
         adaptive.waiting = waiting;
+        if let Some(events) = &self.engine_events {
+            events.set_waiting(waiting);
+        }
         if let Some(synced) = &adaptive.synced {
             for vm in synced.iter() {
                 vm.set_engine_waiting(waiting);
@@ -871,6 +936,7 @@ impl MatrixEngine {
         let EngineMode::Adaptive {
             fallback_us,
             spin_us,
+            linger_us,
             resume_latency_us,
         } = self.mode
         else {
@@ -883,6 +949,13 @@ impl MatrixEngine {
                 return None;
             }
         };
+        if let Some(events) = &self.engine_events
+            && let Err(err) = sleeper.add_other(events.fd())
+        {
+            warn!(
+                "Plane 2 can't wait on scx_pylon's events ({err}); the fallback sweep covers them"
+            );
+        }
         let resume_limit = if resume_latency_us > 0 {
             ResumeLatencyLimit::set(self.engine_cpu, resume_latency_us)
                 .inspect_err(|err| {
@@ -903,7 +976,8 @@ impl MatrixEngine {
         }
         info!(
             "Plane 2 is adaptive: it sleeps when nothing is in flight, for at least {spin_us} us \
-             and at most {fallback_us} us after a sweep"
+             and at most {fallback_us} us after a sweep, and not within {linger_us} us of a \
+             handoff or an event"
         );
         let khz = self.host_tsc_khz;
         Some(Adaptive {
@@ -913,6 +987,8 @@ impl MatrixEngine {
             sleeper,
             fallback_cycles: Self::us_to_cycles(fallback_us, khz),
             spin_cycles: Self::us_to_cycles(spin_us, khz),
+            linger_cycles: Self::us_to_cycles(linger_us, khz),
+            linger_until_tsc: 0,
             _resume_limit: resume_limit,
         })
     }
@@ -2201,6 +2277,20 @@ mod tests {
 
     fn assigned(vm_id: u64) -> CoreState {
         CoreState::Assigned { vm_id, vcpu: 0 }
+    }
+
+    /// The adaptive engine sweeps instead of sleeping until the linger ends, and keeps sweeping
+    /// when it would have anyway.
+    #[test]
+    fn linger_sweeps_until_it_ends() {
+        let sleep = Wait::Sleep {
+            until_tsc: 9_000,
+            reason: WakeReason::Fallback,
+        };
+        assert_eq!(sleep.linger(1_000, 5_000), Wait::Sweep);
+        assert_eq!(sleep.linger(5_000, 5_000), sleep);
+        assert_eq!(sleep.linger(1_000, 0), sleep);
+        assert_eq!(Wait::Sweep.linger(6_000, 5_000), Wait::Sweep);
     }
 
     /// The adaptive engine sleeps until the next deadline or the fallback, whichever is first,

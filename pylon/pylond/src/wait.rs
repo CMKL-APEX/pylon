@@ -12,6 +12,19 @@ use std::{fs, io, ptr};
 
 use log::{info, warn};
 
+/// The `epoll` data of a descriptor that `EngineSleeper::drain` leaves alone: the caller
+/// drains it.
+const OTHER: u64 = u64::MAX;
+
+/// What `EngineSleeper::drain` found.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Drained {
+    /// Doorbells (`eventfd`s added with `add`) it reset.
+    pub doorbells: usize,
+    /// Whether the descriptor added with `add_other` was readable.
+    pub other: bool,
+}
+
 /// Waits for a time or for one of the descriptors in an `epoll` set, whichever comes first.
 ///
 /// The wait is a `ppoll` on the `epoll` descriptor, whose timeout is in nanoseconds: unlike
@@ -36,9 +49,18 @@ impl EngineSleeper {
 
     /// Adds `fd`, an `eventfd`, to the set.
     pub fn add(&self, fd: BorrowedFd<'_>) -> io::Result<()> {
+        self.add_with_data(fd, fd.as_raw_fd() as u64)
+    }
+
+    /// Adds `fd`, which `drain` reports but doesn't read: its owner drains it.
+    pub fn add_other(&self, fd: BorrowedFd<'_>) -> io::Result<()> {
+        self.add_with_data(fd, OTHER)
+    }
+
+    fn add_with_data(&self, fd: BorrowedFd<'_>, data: u64) -> io::Result<()> {
         let mut event = libc::epoll_event {
             events: libc::EPOLLIN as u32,
-            u64: fd.as_raw_fd() as u64,
+            u64: data,
         };
         // SAFETY: `event` is valid for the call, and `fd` is open.
         let rc = unsafe {
@@ -68,11 +90,11 @@ impl EngineSleeper {
         }
     }
 
-    /// Resets every readable `eventfd` in the set and returns how many there were.
-    pub fn drain(&self) -> usize {
+    /// Resets every readable `eventfd` in the set, and reports what was readable.
+    pub fn drain(&self) -> Drained {
         const BATCH: usize = 64;
         let mut events = [libc::epoll_event { events: 0, u64: 0 }; BATCH];
-        let mut drained = 0;
+        let mut drained = Drained::default();
         loop {
             // SAFETY: `events` holds `BATCH` entries; a zero timeout doesn't block.
             let n = unsafe {
@@ -82,6 +104,11 @@ impl EngineSleeper {
                 return drained;
             }
             for event in &events[..n as usize] {
+                if event.u64 == OTHER {
+                    drained.other = true;
+                    continue;
+                }
+                drained.doorbells += 1;
                 let mut count = 0u64;
                 // SAFETY: the event's data is a descriptor in the set, and `count` is 8
                 // writable bytes. A descriptor closed since only fails the read.
@@ -93,7 +120,6 @@ impl EngineSleeper {
                     );
                 }
             }
-            drained += n as usize;
             if (n as usize) < BATCH {
                 return drained;
             }
@@ -117,6 +143,20 @@ impl EngineSleeper {
         let rc = unsafe { libc::ppoll(&raw mut pfd, 1, &raw const timeout, ptr::null()) };
         rc > 0
     }
+}
+
+/// `CLOCK_MONOTONIC` in nanoseconds: the clock of `bpf_ktime_get_ns`, which stamps
+/// `scx_pylon`'s records.
+pub fn monotonic_ns() -> u64 {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `now` is valid for the call; `CLOCK_MONOTONIC` always exists.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut now) };
+    (now.tv_sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(now.tv_nsec as u64)
 }
 
 /// Limits how long the engine's CPU may take to leave an idle state, through its PM QoS
@@ -190,7 +230,13 @@ mod tests {
         let start = Instant::now();
         assert!(sleeper.sleep(10_000_000_000));
         assert!(start.elapsed().as_secs() < 5);
-        assert_eq!(sleeper.drain(), 1);
+        assert_eq!(
+            sleeper.drain(),
+            Drained {
+                doorbells: 1,
+                other: false
+            }
+        );
         assert!(!sleeper.sleep(1_000));
         sleeper.remove(doorbell.as_raw_fd());
         crate::write_eventfd(doorbell.as_raw_fd()).unwrap();

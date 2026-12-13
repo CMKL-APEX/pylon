@@ -918,6 +918,16 @@ pub async fn run_prometheus_server(
                         body.push_str(&format!("pylon_engine_wake_latency_microseconds_bucket{{le=\"+Inf\"}} {}\n", cumulative[LATENCY_BUCKETS_US.len()]));
                         body.push_str(&format!("pylon_engine_wake_latency_microseconds_sum {}\n", wake.sum_us()));
                         body.push_str(&format!("pylon_engine_wake_latency_microseconds_count {}\n", wake.count()));
+                        body.push_str("# HELP pylon_engine_event_latency_microseconds Time from the scx_pylon record that woke the adaptive engine to its wake-up\n");
+                        body.push_str("# TYPE pylon_engine_event_latency_microseconds histogram\n");
+                        let event = &engine.event_latency;
+                        let cumulative = event.cumulative_buckets();
+                        for (le, count) in LATENCY_BUCKETS_US.iter().zip(cumulative.iter()) {
+                            body.push_str(&format!("pylon_engine_event_latency_microseconds_bucket{{le=\"{le}\"}} {count}\n"));
+                        }
+                        body.push_str(&format!("pylon_engine_event_latency_microseconds_bucket{{le=\"+Inf\"}} {}\n", cumulative[LATENCY_BUCKETS_US.len()]));
+                        body.push_str(&format!("pylon_engine_event_latency_microseconds_sum {}\n", event.sum_us()));
+                        body.push_str(&format!("pylon_engine_event_latency_microseconds_count {}\n", event.count()));
 
                         let vms = snapshot.load();
                         for vm in vms.iter() {
