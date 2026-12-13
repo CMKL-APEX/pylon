@@ -382,9 +382,16 @@ SMT and `scx_pylon`:
   9.4% under `pipes`.
 - V3 misses: p99 is 12–28 µs late on deadlines and 14–23 µs
   from a `scx_pylon` record, against 10 µs.
-- `noisy`'s p50 is bimodal, about 85 µs or about 190 µs per run.
-  `poll` reached the fast mode in 3 of 6 runs and `adaptive` at 500 µs
-  in none of 3. Until it is known why, `noisy`'s p50 doesn't hold.
+- V4 misses on `noisy`'s round trip. Every run mixes round trips of
+  about 85 µs and about 190 µs (p90 is 190–280 µs in all of them), and
+  the p50 falls on whichever side holds just over half, so it flips
+  between runs and can't be compared. The mean can: the round trip
+  repeats every millisecond, and the number of samples in the 110 s
+  window gives a mean period of 1227 µs with `poll`, 1254 µs at a
+  50 µs fallback, 1258 µs at 500 µs and 1278 µs at 1000 µs. Adaptive
+  adds about 30 µs to a round trip that wakes vCPUs two or three
+  times, which fits the 9–10 µs p50 from a `scx_pylon` record to the
+  sweep (V3). Faster event wake-ups (§3.9, Q2) would close both.
 
 ## 9. Alternatives Considered
 
