@@ -115,7 +115,9 @@ the metrics exporter reads them at most once a second.
   (`wake_signalled_tsc` non-zero or still `PARKED` since assignment),
   or an orphaned donor being signalled. It also stays while the next
   deadline is less than `spin_us` (default 20 µs) away: a sleep that
-  short costs more than it saves.
+  short costs more than it saves. And it stays for `linger_us`
+  (default 0) after the last sweep that found something in flight, or
+  after a wake-up by a doorbell or a `scx_pylon` record (§3.10).
 - **ARM.** The engine announces that it is going to sleep (§3.5,
   §3.6), then sweeps once more and plans again from that sweep: if it
   put something in flight or brought a deadline within `spin_us`, the
@@ -275,6 +277,36 @@ The wake latency, from the deadline or event to the start of the
 sweep, is measured (§6). If it is too long on a host, raising
 `spin_us` trades CPU for it.
 
+### 3.10 Lingering for latency-sensitive hosts
+
+One wake-up often leads to another within microseconds: a round trip
+between two threads of a guest wakes one vCPU, then, once it runs,
+the other. Each wake-up the engine sleeps through costs the 9–10 µs
+p50 of V3. `--engine-linger-us` keeps the engine sweeping for that
+long after a handoff in flight or a wake-up by an event, so the next
+one is seen at polling speed. Before it sleeps again, the engine drops
+the `scx_pylon` records that came while it swept: it has acted on
+them.
+
+On bare metal, against `poll` in the same session (three runs each):
+
+| `--engine-linger-us` | `noisy` mean period | `pylond` CPUs, `noisy` | Engine busy, `pipes` |
+|---|---|---|---|
+| `poll` | 1256 µs | 1.00 | 100% |
+| 0 (default) | 1267 µs (+11) | 0.04–0.05 | 9.6% |
+| 50 | 1255 µs (−1) | 0.14–0.22 | 9.4–9.8% |
+| 200 | 1224 µs (−32) | 0.45 | 10.0–10.2% |
+
+`pipes`' throughput doesn't change. The default stays 0: most hosts
+gain more from the CPU. **A latency-sensitive host should run
+`--engine-mode adaptive --engine-linger-us 200`**: round trips as
+short as polling (shorter in this measurement, not yet explained) for
+about half the engine CPU. At 50 µs the mean matches `poll`, but two
+of three runs had a worse p99 (385–407 µs against 311–338 µs).
+
+The period with `poll` itself moved by about 30 µs between sessions,
+so only compare rows measured together.
+
 ## 4. Component Changes
 
 ### 4.1 `pylond` (`pylon/pylond/src/engine.rs`, `main.rs`, `control.rs`)
@@ -287,6 +319,7 @@ sweep, is measured (§6). If it is too long on a host, raising
   - `--engine-mode poll|adaptive` (default `poll`);
   - `--engine-fallback-us` (default 500);
   - `--engine-spin-us` (default 20);
+  - `--engine-linger-us` (default 0; §3.10);
   - `--engine-resume-latency-us` (default 10; 0 leaves it alone).
 - Plane 1 creates each VM's doorbell and attaches it to the
   registration reply.
@@ -391,7 +424,7 @@ SMT and `scx_pylon`:
   50 µs fallback, 1258 µs at 500 µs and 1278 µs at 1000 µs. Adaptive
   adds about 30 µs to a round trip that wakes vCPUs two or three
   times, which fits the 9–10 µs p50 from a `scx_pylon` record to the
-  sweep (V3). Faster event wake-ups (§3.9, Q2) would close both.
+  sweep (V3). Lingering (§3.10) closes it, at a cost in CPU.
 
 ## 9. Alternatives Considered
 
@@ -413,8 +446,8 @@ SMT and `scx_pylon`:
 
 - **Q1.** Is 10 µs a resume latency the reference hosts honour, and what
   does it cost in power against a deeper state?
-- **Q2.** After #54, does the engine need to stay in SWEEP for a short
-  time after any action, because one handoff often leads to another?
+- **Q2.** After #54, does the default `linger_us` (§3.10) need to be
+  above 0, because one handoff often leads to another?
 - **Q3.** Should `fallback_us` follow the guest agent's interval, the
   fastest one any registered VM reports at?
 - **Q4.** Does the engine CPU need `nohz_full` once the engine sleeps,

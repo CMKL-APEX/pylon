@@ -18,9 +18,9 @@ use log::{info, warn};
 use memmap2::MmapMut;
 use pylond::control::{ControlPlane, run_prometheus_server};
 use pylond::engine::{
-    DEFAULT_ENGINE_CPU, DEFAULT_FALLBACK_US, DEFAULT_RESUME_LATENCY_US, DEFAULT_SPIN_US,
-    EngineMode, FORCE_HANDOFF_US, MatrixEngine, REVOKE_GRACE_PERIOD_US, calibrate_tsc_khz,
-    default_counter_khz,
+    DEFAULT_ENGINE_CPU, DEFAULT_FALLBACK_US, DEFAULT_LINGER_US, DEFAULT_RESUME_LATENCY_US,
+    DEFAULT_SPIN_US, EngineMode, FORCE_HANDOFF_US, MatrixEngine, REVOKE_GRACE_PERIOD_US,
+    calibrate_tsc_khz, default_counter_khz,
 };
 use pylond::{
     BLOCKED_WRITE_LIMIT, DEFAULT_SOCKET_PATH, EngineCounters, MAX_PCPUS, PcpuOwnerTable,
@@ -77,6 +77,11 @@ struct CliArgs {
     /// sweeping when its next wake-up is closer. Must be less than `--engine-fallback-us`.
     #[arg(long, default_value_t = DEFAULT_SPIN_US, value_parser = clap::value_parser!(u64).range(0..=100_000))]
     engine_spin_us: u64,
+
+    /// With `--engine-mode adaptive`, how long the engine keeps sweeping after a handoff or a
+    /// wake-up by a VMM or `scx_pylon`, in microseconds, to catch the next one at polling speed.
+    #[arg(long, default_value_t = DEFAULT_LINGER_US, value_parser = clap::value_parser!(u64).range(0..=100_000))]
+    engine_linger_us: u64,
 
     /// With `--engine-mode adaptive`, the limit on how long the engine CPU takes to leave an
     /// idle state, in microseconds, set while `pylond` runs; 0 leaves it alone.
@@ -148,6 +153,7 @@ fn engine_mode(args: &CliArgs) -> result::Result<EngineMode, String> {
         EngineModeArg::Adaptive => Ok(EngineMode::Adaptive {
             fallback_us: args.engine_fallback_us,
             spin_us: args.engine_spin_us,
+            linger_us: args.engine_linger_us,
             resume_latency_us: args.engine_resume_latency_us,
         }),
     }
@@ -549,6 +555,21 @@ mod tests {
             Ok(EngineMode::Adaptive {
                 fallback_us: DEFAULT_FALLBACK_US,
                 spin_us: DEFAULT_SPIN_US,
+                linger_us: DEFAULT_LINGER_US,
+                resume_latency_us: DEFAULT_RESUME_LATENCY_US,
+            })
+        );
+        assert_eq!(
+            engine_mode(&args(&[
+                "--engine-mode",
+                "adaptive",
+                "--engine-linger-us",
+                "100"
+            ])),
+            Ok(EngineMode::Adaptive {
+                fallback_us: DEFAULT_FALLBACK_US,
+                spin_us: DEFAULT_SPIN_US,
+                linger_us: 100,
                 resume_latency_us: DEFAULT_RESUME_LATENCY_US,
             })
         );
