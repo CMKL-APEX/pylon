@@ -10,8 +10,9 @@ use core::arch::x86_64::{__cpuid_count, _mm_pause};
 #[cfg(not(target_arch = "x86_64"))]
 use core::hint::spin_loop;
 use std::array::from_fn;
+use std::os::fd::{AsRawFd, RawFd};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering, fence};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -126,11 +127,52 @@ pub enum EngineMode {
 
 /// What the adaptive engine needs while it runs (`MatrixEngine::start_adaptive`).
 struct Adaptive {
+    /// Whether the VMs were told the engine may sleep.
+    waiting: bool,
+    /// The snapshot whose doorbells are in the sleeper's set.
+    synced: Option<Arc<Vec<VmHandle>>>,
+    /// The doorbells in the sleeper's set.
+    registered: Vec<RawFd>,
     sleeper: EngineSleeper,
     fallback_cycles: u64,
     spin_cycles: u64,
     /// Restores the CPU's resume latency limit when the engine stops.
     _resume_limit: Option<ResumeLatencyLimit>,
+}
+
+/// The engine's busy time and sweeps since it last published them to `EngineCounters`.
+struct SweepStats {
+    busy_cycles: u64,
+    sweeps: u64,
+    published_tsc: u64,
+    counter_khz: u64,
+}
+
+impl SweepStats {
+    fn new(now_tsc: u64, counter_khz: u64) -> Self {
+        Self {
+            busy_cycles: 0,
+            sweeps: 0,
+            published_tsc: now_tsc,
+            counter_khz,
+        }
+    }
+
+    /// Counts a sweep from `start_tsc` to `end_tsc`, and publishes the counts once a
+    /// millisecond, so the exporter's reads don't pull the line away every sweep.
+    fn record(&mut self, start_tsc: u64, end_tsc: u64, counters: &EngineCounters) {
+        self.busy_cycles += end_tsc.saturating_sub(start_tsc);
+        self.sweeps += 1;
+        if end_tsc.saturating_sub(self.published_tsc) >= self.counter_khz {
+            self.publish(counters);
+            self.published_tsc = end_tsc;
+        }
+    }
+
+    fn publish(&mut self, counters: &EngineCounters) {
+        counters.add(self.busy_cycles, self.sweeps, self.counter_khz);
+        (self.busy_cycles, self.sweeps) = (0, 0);
+    }
 }
 
 /// Converts `cycles` counter ticks at `counter_khz` to nanoseconds.
@@ -708,52 +750,118 @@ impl MatrixEngine {
             self.engine_cpu, self.has_timed_wait
         );
 
-        let adaptive = self.start_adaptive();
-        let publish_cycles = self.host_tsc_khz.max(1);
-        let mut busy_cycles = 0u64;
-        let mut sweeps = 0u64;
-        let mut published_tsc = read_tsc();
+        let mut adaptive = self.start_adaptive();
+        let mut stats = SweepStats::new(read_tsc(), self.host_tsc_khz);
         while !stop.load(Ordering::Relaxed) {
-            let now_tsc = read_tsc();
-            self.poll_once(now_tsc);
-            let end_tsc = read_tsc();
-            busy_cycles += end_tsc.saturating_sub(now_tsc);
-            sweeps += 1;
-            // Once a millisecond, so the exporter's reads don't pull the line away every sweep.
-            if end_tsc.saturating_sub(published_tsc) >= publish_cycles {
-                self.counters.add(busy_cycles, sweeps, self.host_tsc_khz);
-                (busy_cycles, sweeps, published_tsc) = (0, 0, end_tsc);
+            if let Some(adaptive) = &mut adaptive {
+                self.sync_doorbells(adaptive);
             }
-            let wait = match &adaptive {
-                Some(adaptive) => self.plan_wait(
-                    now_tsc,
-                    end_tsc,
-                    adaptive.fallback_cycles,
-                    adaptive.spin_cycles,
-                ),
-                None => Wait::Sweep,
+            let now_tsc = read_tsc();
+            let end_tsc = self.timed_sweep(now_tsc, &mut stats);
+            let Some(adaptive) = &mut adaptive else {
+                pause_cycles(now_tsc, sweep_cycles, self.has_timed_wait);
+                continue;
             };
-            match (wait, &adaptive) {
-                (Wait::Sleep { until_tsc, reason }, Some(adaptive)) => {
-                    let khz = self.host_tsc_khz;
-                    adaptive
-                        .sleeper
-                        .sleep(cycles_to_ns(until_tsc.saturating_sub(end_tsc), khz));
-                    let woke_tsc = read_tsc();
-                    self.counters.record_sleep(
-                        cycles_to_ns(woke_tsc.saturating_sub(end_tsc), khz),
-                        reason,
-                        cycles_to_ns(woke_tsc.saturating_sub(until_tsc), khz) / 1000,
-                    );
+            let (fallback, spin) = (adaptive.fallback_cycles, adaptive.spin_cycles);
+            let mut sweep_end = end_tsc;
+            let mut wait = self.plan_wait(now_tsc, end_tsc, fallback, spin);
+            if matches!(wait, Wait::Sleep { .. }) && !adaptive.waiting {
+                // Announce the sleep, then sweep once more: a VMM that published a state
+                // before it saw the announcement is seen by this sweep (spec 11 §3.8).
+                self.set_waiting(adaptive, true);
+                let arm_tsc = read_tsc();
+                sweep_end = self.timed_sweep(arm_tsc, &mut stats);
+                wait = self.plan_wait(arm_tsc, sweep_end, fallback, spin);
+            }
+            match wait {
+                Wait::Sweep => {
+                    if adaptive.waiting {
+                        self.set_waiting(adaptive, false);
+                    }
+                    pause_cycles(now_tsc, sweep_cycles, self.has_timed_wait);
                 }
-                _ => pause_cycles(now_tsc, sweep_cycles, self.has_timed_wait),
+                Wait::Sleep { until_tsc, reason } => {
+                    let khz = self.host_tsc_khz;
+                    let rung = adaptive
+                        .sleeper
+                        .sleep(cycles_to_ns(until_tsc.saturating_sub(sweep_end), khz));
+                    let woke_tsc = read_tsc();
+                    let slept = cycles_to_ns(woke_tsc.saturating_sub(sweep_end), khz);
+                    if rung && adaptive.sleeper.drain() > 0 {
+                        self.counters
+                            .record_sleep(slept, WakeReason::Doorbell, None);
+                    } else {
+                        let late = cycles_to_ns(woke_tsc.saturating_sub(until_tsc), khz) / 1000;
+                        self.counters.record_sleep(slept, reason, Some(late));
+                    }
+                }
             }
         }
-        self.counters.add(busy_cycles, sweeps, self.host_tsc_khz);
+        stats.publish(&self.counters);
+        if let Some(adaptive) = &mut adaptive {
+            self.set_waiting(adaptive, false);
+        }
         if owns_cpu {
             self.pcpu_owners.write_owner(self.engine_cpu, 0, 0);
         }
         Ok(())
+    }
+
+    /// Runs one sweep at `now_tsc`, counts it in `stats`, and returns when it ended.
+    fn timed_sweep(&mut self, now_tsc: u64, stats: &mut SweepStats) -> u64 {
+        self.poll_once(now_tsc);
+        let end_tsc = read_tsc();
+        stats.record(now_tsc, end_tsc, &self.counters);
+        end_tsc
+    }
+
+    /// Keeps the sleeper's set to the doorbells of the VMs in the current snapshot, and their
+    /// `engine_waiting` to `adaptive.waiting`. Only does anything after Plane 1 published a
+    /// new snapshot.
+    fn sync_doorbells(&self, adaptive: &mut Adaptive) {
+        let current = self.vm_snapshot.load();
+        if adaptive
+            .synced
+            .as_ref()
+            .is_some_and(|synced| Arc::ptr_eq(synced, &current))
+        {
+            return;
+        }
+        // The old snapshot still holds the old doorbells open, so these are the same files.
+        for fd in adaptive.registered.drain(..) {
+            adaptive.sleeper.remove(fd);
+        }
+        for vm in current.iter() {
+            if let Some(doorbell) = vm.engine_doorbell() {
+                match adaptive.sleeper.add(doorbell) {
+                    Ok(()) => adaptive.registered.push(doorbell.as_raw_fd()),
+                    Err(err) => warn!(
+                        "Plane 2 can't wait on VM {}'s doorbell ({err}); its changes are \
+                         noticed by the fallback sweep",
+                        vm.vm_id()
+                    ),
+                }
+            }
+            vm.set_engine_waiting(adaptive.waiting);
+        }
+        if adaptive.waiting {
+            fence(Ordering::SeqCst);
+        }
+        adaptive.synced = Some(Arc::clone(&current));
+    }
+
+    /// Tells every VM whether the engine may sleep (spec 11 §3.5). Setting it is followed by a
+    /// full fence, so the sweeps after it see any state a VMM published before reading it.
+    fn set_waiting(&self, adaptive: &mut Adaptive, waiting: bool) {
+        adaptive.waiting = waiting;
+        if let Some(synced) = &adaptive.synced {
+            for vm in synced.iter() {
+                vm.set_engine_waiting(waiting);
+            }
+        }
+        if waiting {
+            fence(Ordering::SeqCst);
+        }
     }
 
     /// Prepares the adaptive mode on the engine thread, if it is set: the sleeper, the CPU's
@@ -799,6 +907,9 @@ impl MatrixEngine {
         );
         let khz = self.host_tsc_khz;
         Some(Adaptive {
+            waiting: false,
+            synced: None,
+            registered: Vec::with_capacity(MAX_TRACKED_VMS),
             sleeper,
             fallback_cycles: Self::us_to_cycles(fallback_us, khz),
             spin_cycles: Self::us_to_cycles(spin_us, khz),

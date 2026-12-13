@@ -11,7 +11,7 @@ use core::array::from_fn;
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::mem::{size_of, zeroed};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
@@ -41,17 +41,24 @@ pub enum WakeReason {
     Deadline,
     /// The fallback sweep, `--engine-fallback-us` after the last one.
     Fallback,
+    /// A VMM rang its engine doorbell after publishing a vCPU state.
+    Doorbell,
 }
 
 impl WakeReason {
     /// Every reason, in the order of `EngineCounters::wakeups`.
-    pub const ALL: [WakeReason; 2] = [WakeReason::Deadline, WakeReason::Fallback];
+    pub const ALL: [WakeReason; 3] = [
+        WakeReason::Deadline,
+        WakeReason::Fallback,
+        WakeReason::Doorbell,
+    ];
 
     /// The reason's `reason` label in the metrics.
     pub fn label(self) -> &'static str {
         match self {
             WakeReason::Deadline => "deadline",
             WakeReason::Fallback => "fallback",
+            WakeReason::Doorbell => "doorbell",
         }
     }
 }
@@ -89,12 +96,14 @@ impl EngineCounters {
         self.sweeps.load(Ordering::Relaxed)
     }
 
-    /// Records a sleep of `slept_ns` nanoseconds that ended for `reason`, `late_us`
-    /// microseconds after the time asked for.
-    pub fn record_sleep(&self, slept_ns: u64, reason: WakeReason, late_us: u64) {
+    /// Records a sleep of `slept_ns` nanoseconds that ended for `reason`, and for a timed
+    /// wake-up, `late_us` microseconds after the time asked for.
+    pub fn record_sleep(&self, slept_ns: u64, reason: WakeReason, late_us: Option<u64>) {
         self.sleep_ns.fetch_add(slept_ns, Ordering::Relaxed);
         self.wakeups[reason as usize].fetch_add(1, Ordering::Relaxed);
-        self.wake_latency.record(late_us);
+        if let Some(late_us) = late_us {
+            self.wake_latency.record(late_us);
+        }
     }
 
     /// Time the engine has spent asleep, in nanoseconds.
@@ -547,6 +556,9 @@ struct VmHandleInner {
     /// when the VMM asked for a session. Dropping the last handle closes it, which tells the
     /// VMM that `pylond` no longer manages the VM.
     session: Option<OwnedFd>,
+    /// The `eventfd` the VMM writes after it publishes a vCPU state while the engine waits
+    /// (`spec/11-adaptive-engine.md` §3.5), if it sent one.
+    engine_doorbell: Option<OwnedFd>,
     /// The registering peer's UID from `SO_PEERCRED`, if known. Only that UID, root and
     /// `pylond`'s own UID may change the VM's policy or read its stats.
     owner_uid: Option<u32>,
@@ -646,6 +658,7 @@ impl VmHandle {
                 vmm_pid: 0,
                 vmm_pidfd: None,
                 session: None,
+                engine_doorbell: None,
                 owner_uid: None,
                 shm_mmap,
                 kick_irqfds,
@@ -879,6 +892,32 @@ impl VmHandle {
         })?;
         inner.session = Some(session);
         Ok(self)
+    }
+
+    /// Keeps `doorbell`, the VMM's engine doorbell, for the engine to wait on
+    /// (`spec/11-adaptive-engine.md` §3.5).
+    pub fn with_engine_doorbell(mut self, doorbell: OwnedFd) -> Result<Self, Error> {
+        let vm_id = self.inner.vm_id;
+        let inner = Arc::get_mut(&mut self.inner).ok_or(Error::InvalidRegistration {
+            vm_id,
+            reason: "VM handle is already shared".to_owned(),
+        })?;
+        inner.engine_doorbell = Some(doorbell);
+        Ok(self)
+    }
+
+    /// The VMM's engine doorbell, if it sent one.
+    pub fn engine_doorbell(&self) -> Option<BorrowedFd<'_>> {
+        self.inner.engine_doorbell.as_ref().map(AsFd::as_fd)
+    }
+
+    /// Tells the VMM whether the engine may be asleep, so that it rings the engine doorbell
+    /// after publishing a vCPU state (`spec/11-adaptive-engine.md` §3.5, §3.8).
+    pub fn set_engine_waiting(&self, waiting: bool) {
+        self.host_page()
+            .header
+            .engine_waiting
+            .store(u32::from(waiting), Ordering::Relaxed);
     }
 
     /// Whether the VMM closed its end of the VM's session. `false` for a VM without one.
