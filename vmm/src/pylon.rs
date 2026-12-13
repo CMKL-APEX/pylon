@@ -1974,6 +1974,43 @@ mod tests {
         evt.read().unwrap_err();
     }
 
+    /// V6 (`spec/11-adaptive-engine.md` §6): however fast a guest asks to park, the VMM rings
+    /// `pylond`'s doorbell once per state it publishes. A parked vCPU publishes nothing until
+    /// `pylond` wakes it, so the guest can't ring more often than `pylond` assigns cores.
+    #[test]
+    fn test_a_guest_parking_as_fast_as_it_can_rings_once_per_state() {
+        const CYCLES: u64 = 1000;
+        let state = running_vcpu0_state_parking_in_kvm();
+        let evt = EventFd::new(libc::EFD_NONBLOCK).unwrap();
+        // SAFETY: `dup` returns a new descriptor for the same eventfd, owned by the `File`.
+        let doorbell = unsafe { File::from_raw_fd(libc::dup(evt.as_raw_fd())) };
+        state.set_engine_doorbell(Some(doorbell));
+        state
+            .host_page()
+            .header
+            .engine_waiting
+            .store(1, Ordering::Relaxed);
+        let slot = state.vcpu_slot(0).unwrap();
+        let host = state.host_slot(0).unwrap();
+
+        for _ in 0..CYCLES {
+            // The guest asks to park: `PARKED`, one ring.
+            slot.state.store(VCPU_STATE_PARKING, Ordering::Release);
+            assert!(state.check_and_park_vcpu(0, || None, |_| true));
+            // Exits while parked, with the guest asking again each time: no state, no ring.
+            for _ in 0..10 {
+                slot.state.store(VCPU_STATE_PARKING, Ordering::Release);
+                assert!(!state.check_and_park_vcpu(0, || None, |_| true));
+                assert_eq!(host.state.load(Ordering::Acquire), VCPU_STATE_PARKED);
+            }
+            // `pylond` assigns a core: `RUNNING`, one ring.
+            state.wake_vcpu(0).unwrap();
+            assert!(state.check_and_park_vcpu(0, || None, |_| true));
+            assert_eq!(host.state.load(Ordering::Acquire), VCPU_STATE_RUNNING);
+        }
+        assert_eq!(evt.read().unwrap(), 2 * CYCLES);
+    }
+
     #[test]
     fn test_park_in_kvm_halts_and_runs_again_only_when_woken() {
         let state = running_vcpu0_state_parking_in_kvm();

@@ -381,6 +381,20 @@ so only compare rows measured together.
   can makes the VMM ring at most once per transition, and the engine
   sweeps at most as often as it does today.
 
+  **Holds.** The VMM rings only after it publishes `PARKED` or
+  `RUNNING`. A parked vCPU publishes nothing until `pylond` writes its
+  wake `eventfd`: its exits, and its guest asking to park again, ring
+  nothing. So a guest rings at most twice per core `pylond` assigns
+  it, plus once per vCPU at start (the VMM test
+  `test_a_guest_parking_as_fast_as_it_can_rings_once_per_state`: 1000
+  park requests, each followed by 10 more while parked, ring 2000
+  times). On the engine's side, a ring wakes at most one sweep, and
+  each pass of the loop either pauses `SWEEP_INTERVAL_NS` as `poll`
+  does or makes a `ppoll` call, which takes longer. So the engine can't
+  sweep more often than `poll` mode. On bare metal, the load that
+  wakes vCPUs most (`pipes`) swept 8.5–12.8 M times a run against
+  110 M with `poll`.
+
 New metrics, in both modes:
 
 - `pylon_engine_busy_seconds_total`;
