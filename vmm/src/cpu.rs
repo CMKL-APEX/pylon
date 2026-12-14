@@ -1443,6 +1443,17 @@ impl CpuManager {
                         let vcpu_for_park = &vcpu;
                         // Looked up once: the run loop counts every `KVM_RUN` for `pylond`.
                         let pylon_state = pylon::global_state();
+                        // A signal that this loop has to act on ends a park in the VMM early, and
+                        // the park goes on before the next KVM_RUN (`spec/12-snapshot-restore.md`
+                        // §3.2). An NMI kick counts until it is acknowledged, so that it is
+                        // injected once.
+                        let pylon_interrupted = || {
+                            vcpus_pause_signalled.load(Ordering::SeqCst)
+                                || vcpus_kill_signalled.load(Ordering::SeqCst)
+                                || vcpu_kill.load(Ordering::SeqCst)
+                                || (vcpus_kick_signalled.load(Ordering::SeqCst)
+                                    && !vcpu_run_interrupted.load(Ordering::SeqCst))
+                        };
                         loop {
                             // If we are being told to pause, we park the thread
                             // until the pause boolean is toggled.
@@ -1513,6 +1524,12 @@ impl CpuManager {
                                 break;
                             }
 
+                            if let Some(pylon) = &pylon_state
+                                && !pylon.continue_park_in_vmm(vcpu_id, pylon_interrupted)
+                            {
+                                continue;
+                            }
+
                             let mut vcpu = vcpu.lock().unwrap();
                             if let Some(pylon) = &pylon_state {
                                 pylon.count_kvm_run(vcpu_id);
@@ -1569,9 +1586,17 @@ impl CpuManager {
                                 }
                             }
                             drop(vcpu);
-                            pylon::check_and_park_vcpu(vcpu_id, read_guest_timer, |op| {
-                                pylon::kvm_park_op(vcpu_for_park.lock().unwrap().vcpu.as_ref(), op)
-                            });
+                            pylon::check_and_park_vcpu(
+                                vcpu_id,
+                                read_guest_timer,
+                                pylon_interrupted,
+                                |op| {
+                                    pylon::kvm_park_op(
+                                        vcpu_for_park.lock().unwrap().vcpu.as_ref(),
+                                        op,
+                                    )
+                                },
+                            );
 
                             // We've been told to terminate
                             if vcpus_kill_signalled.load(Ordering::SeqCst)

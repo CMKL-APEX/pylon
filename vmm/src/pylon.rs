@@ -361,6 +361,9 @@ pub struct PylonVmmState {
     parked_in_kvm: Vec<AtomicBool>,
     /// One per vCPU: the bound on how long it stays parked inside KVM (§3.6).
     park_bounds: Vec<ParkBound>,
+    /// One per vCPU: whether a park in the VMM was ended early for the run loop and goes on
+    /// before the vCPU runs (`continue_park_in_vmm`). Only the vCPU's own thread uses it.
+    parked_in_vmm: Vec<AtomicBool>,
     shutting_down: AtomicBool,
     /// Set while no `pylond` manages the VM: before it registers, and after its session ends
     /// (`spec/10-pylond-restart.md` §3.2). The VMM then parks no vCPU.
@@ -565,6 +568,7 @@ impl PylonVmmState {
             wake_eventfds,
             parked_in_kvm: (0..num_vcpus).map(|_| AtomicBool::new(false)).collect(),
             park_bounds: (0..num_vcpus).map(|_| ParkBound::default()).collect(),
+            parked_in_vmm: (0..num_vcpus).map(|_| AtomicBool::new(false)).collect(),
             shutting_down: AtomicBool::new(false),
             unmanaged: AtomicBool::new(true),
             engine_doorbell: Mutex::new(None),
@@ -990,6 +994,11 @@ impl PylonVmmState {
     /// woken by `pylond` (or VM shutdown), and restores `VCPU_STATE_RUNNING`. Returns `true` if
     /// the vCPU parked and woke up.
     ///
+    /// A park in the VMM also ends early, still `PARKED`, when a signal interrupts it and
+    /// `interrupted` says the run loop has to act on it (a pause, an NMI or a kill). It then
+    /// returns `true` too, and the run loop calls `continue_park_in_vmm` before its next
+    /// `KVM_RUN` (`spec/12-snapshot-restore.md` §3.2).
+    ///
     /// The request comes from the shared page's `state`, the revocation, its deadline and the
     /// tag from the `PylonHostPage`, which the guest can't write. The VMM writes what it
     /// publishes to both: `pylond` reads the host page, the guest its copy.
@@ -1010,6 +1019,7 @@ impl PylonVmmState {
         &self,
         vcpu_id: u32,
         read_guest_timer: impl FnOnce() -> Option<u64>,
+        interrupted: impl Fn() -> bool,
         mut vcpu_op: impl FnMut(KvmParkOp) -> bool,
     ) -> bool {
         // The guest can write `slot`: only its `PARKING` request is read from there, and
@@ -1133,8 +1143,37 @@ impl PylonVmmState {
             return true;
         }
 
-        self.park_vcpu(vcpu_id);
+        if self.park_vcpu(vcpu_id, interrupted) {
+            self.end_park_in_vmm(vcpu_id);
+        } else {
+            self.parked_in_vmm[vcpu_id as usize].store(true, Ordering::Relaxed);
+        }
+        true
+    }
 
+    /// Goes on with a park in the VMM that `interrupted` ended early (`check_and_park_vcpu`),
+    /// once the run loop has acted on the signal. Returns whether the vCPU may run: `false`
+    /// when it is still parked because `interrupted` ended the wait again.
+    pub fn continue_park_in_vmm(&self, vcpu_id: u32, interrupted: impl Fn() -> bool) -> bool {
+        let Some(parked) = self.parked_in_vmm.get(vcpu_id as usize) else {
+            return true;
+        };
+        if !parked.load(Ordering::Relaxed) {
+            return true;
+        }
+        if !self.park_vcpu(vcpu_id, interrupted) {
+            return false;
+        }
+        parked.store(false, Ordering::Relaxed);
+        self.end_park_in_vmm(vcpu_id);
+        true
+    }
+
+    /// Publishes that a vCPU parked in the VMM runs again, unless the VM is shutting down.
+    fn end_park_in_vmm(&self, vcpu_id: u32) {
+        let (Some(slot), Some(host)) = (self.vcpu_slot(vcpu_id), self.host_slot(vcpu_id)) else {
+            return;
+        };
         host.park_timer_deadline_tsc.store(0, Ordering::Relaxed);
         slot.park_timer_deadline_tsc.store(0, Ordering::Relaxed);
         if !self.shutting_down.load(Ordering::Acquire) {
@@ -1142,8 +1181,6 @@ impl PylonVmmState {
             slot.state.store(VCPU_STATE_RUNNING, Ordering::Release);
             self.notify_engine();
         }
-
-        true
     }
 
     /// Starts the bound on a park inside KVM: the vCPU's timer interrupts `KVM_RUN` from
@@ -1182,20 +1219,29 @@ impl PylonVmmState {
     }
 
     /// Blocks the calling vCPU thread on its per-vCPU wake `EventFd` until signaled by `pylond`
-    /// or until VM shutdown is initiated.
-    pub fn park_vcpu(&self, vcpu_id: u32) {
+    /// or until VM shutdown is initiated. Returns `false`, without waiting further, when
+    /// `interrupted` is set before the wait or when a signal interrupts it: the run loop has to
+    /// act on that signal, and Cloud Hypervisor's pause gives up after a second without an
+    /// answer, leaving the VM's other vCPUs paused (`spec/12-snapshot-restore.md` §1).
+    pub fn park_vcpu(&self, vcpu_id: u32, interrupted: impl Fn() -> bool) -> bool {
         let Some(wake_evt) = self.wake_eventfds.get(vcpu_id as usize) else {
-            return;
+            return true;
         };
 
         while !self.shutting_down.load(Ordering::Acquire) && !self.unmanaged.load(Ordering::SeqCst)
         {
-            match wake_evt.read() {
+            // A signal that arrived before the read doesn't interrupt it, so the flags are
+            // checked first. The run loop's sender signals again every 10 ms.
+            if interrupted() {
+                return false;
+            }
+            match read_eventfd_once(wake_evt) {
                 Ok(_) => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
         }
+        true
     }
 
     /// Signals `wake_eventfds[vcpu_id]` to wake a parked vCPU thread.
@@ -1320,6 +1366,22 @@ fn signal_own_thread(tid: u32) {
 }
 
 /// Empties `evt` without blocking, whether or not it is non-blocking.
+/// Reads `evt` once. Unlike `EventFd::read`, whose `read_exact` retries a read that a signal
+/// interrupted, it returns `ErrorKind::Interrupted` then, so a parked vCPU thread sees the
+/// signal.
+fn read_eventfd_once(evt: &EventFd) -> io::Result<u64> {
+    let mut buf = [0u8; size_of::<u64>()];
+    // SAFETY: reads at most `buf.len()` bytes into `buf` from a valid file descriptor.
+    let n = unsafe { libc::read(evt.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if n as usize != buf.len() {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(u64::from_ne_bytes(buf))
+}
+
 fn drain_eventfd(evt: &EventFd) {
     let mut pollfd = libc::pollfd {
         fd: evt.as_raw_fd(),
@@ -1601,14 +1663,16 @@ pub fn on_vcpu_thread_start(vcpu_id: u32, read_guest_tsc: impl FnOnce() -> Optio
 
 /// Hook for the `vcpu.run()` exit loop (`vmm/src/cpu.rs`): parks the vCPU thread if the
 /// guest asked to or a revocation's deadline passed. `read_guest_timer` is only called then,
-/// and `vcpu_op` only when parking inside KVM.
+/// and `vcpu_op` only when parking inside KVM. `interrupted` says whether the run loop has a
+/// signal to act on, which ends a park in the VMM early.
 pub fn check_and_park_vcpu(
     vcpu_id: u32,
     read_guest_timer: impl FnOnce() -> Option<u64>,
+    interrupted: impl Fn() -> bool,
     vcpu_op: impl FnMut(KvmParkOp) -> bool,
 ) -> bool {
     if let Some(state) = global_state() {
-        state.check_and_park_vcpu(vcpu_id, read_guest_timer, vcpu_op)
+        state.check_and_park_vcpu(vcpu_id, read_guest_timer, interrupted, vcpu_op)
     } else {
         false
     }
@@ -1825,7 +1889,7 @@ mod tests {
         let slot1 = state.vcpu_slot(1).unwrap();
 
         // Nothing asked: an exit to userspace leaves it running.
-        assert!(!state.check_and_park_vcpu(1, || None, |_| false));
+        assert!(!state.check_and_park_vcpu(1, || None, || false, |_| false));
         assert_eq!(slot1.state.load(Ordering::Acquire), VCPU_STATE_RUNNING);
         assert_eq!(slot1.park_on_boot.load(Ordering::Acquire), 1);
 
@@ -1842,7 +1906,7 @@ mod tests {
         // The tag is gone: a later request is an ordinary revocation again, which waits for its
         // deadline.
         request_park(&state, 1, u64::MAX);
-        assert!(!state.check_and_park_vcpu(1, || None, |_| false));
+        assert!(!state.check_and_park_vcpu(1, || None, || false, |_| false));
         assert_eq!(slot1.revoke_requested.load(Ordering::Acquire), 1);
     }
 
@@ -1896,7 +1960,7 @@ mod tests {
         let slot = state.vcpu_slot(vcpu_id).unwrap();
         let state_worker = Arc::clone(state);
         let worker = thread::spawn(move || {
-            state_worker.check_and_park_vcpu(vcpu_id, || guest_timer, |_| false)
+            state_worker.check_and_park_vcpu(vcpu_id, || guest_timer, || false, |_| false)
         });
 
         for _ in 0..200 {
@@ -1953,7 +2017,7 @@ mod tests {
         let waiting = &state.host_page().header.engine_waiting;
         let park = || {
             request_park(&state, 0, 0);
-            assert!(state.check_and_park_vcpu(0, || None, |_| true));
+            assert!(state.check_and_park_vcpu(0, || None, || false, |_| true));
         };
 
         // The engine is sweeping: no ring.
@@ -1963,7 +2027,7 @@ mod tests {
         // The engine may sleep: the next published state rings, once.
         state.wake_vcpu(0).unwrap();
         waiting.store(1, Ordering::Relaxed);
-        assert!(state.check_and_park_vcpu(0, || None, |_| true));
+        assert!(state.check_and_park_vcpu(0, || None, || false, |_| true));
         assert_eq!(evt.read().unwrap(), 1);
         park();
         assert_eq!(evt.read().unwrap(), 1);
@@ -1996,16 +2060,16 @@ mod tests {
         for _ in 0..CYCLES {
             // The guest asks to park: `PARKED`, one ring.
             slot.state.store(VCPU_STATE_PARKING, Ordering::Release);
-            assert!(state.check_and_park_vcpu(0, || None, |_| true));
+            assert!(state.check_and_park_vcpu(0, || None, || false, |_| true));
             // Exits while parked, with the guest asking again each time: no state, no ring.
             for _ in 0..10 {
                 slot.state.store(VCPU_STATE_PARKING, Ordering::Release);
-                assert!(!state.check_and_park_vcpu(0, || None, |_| true));
+                assert!(!state.check_and_park_vcpu(0, || None, || false, |_| true));
                 assert_eq!(host.state.load(Ordering::Acquire), VCPU_STATE_PARKED);
             }
             // `pylond` assigns a core: `RUNNING`, one ring.
             state.wake_vcpu(0).unwrap();
-            assert!(state.check_and_park_vcpu(0, || None, |_| true));
+            assert!(state.check_and_park_vcpu(0, || None, || false, |_| true));
             assert_eq!(host.state.load(Ordering::Acquire), VCPU_STATE_RUNNING);
         }
         assert_eq!(evt.read().unwrap(), 2 * CYCLES);
@@ -2022,6 +2086,7 @@ mod tests {
         assert!(state.check_and_park_vcpu(
             0,
             || None,
+            || false,
             |op| {
                 ops.push(op);
                 true
@@ -2037,6 +2102,7 @@ mod tests {
         assert!(!state.check_and_park_vcpu(
             0,
             || None,
+            || false,
             |op| {
                 ops.push(op);
                 true
@@ -2050,6 +2116,7 @@ mod tests {
         assert!(state.check_and_park_vcpu(
             0,
             || None,
+            || false,
             |op| {
                 ops.push(op);
                 true
@@ -2069,16 +2136,80 @@ mod tests {
         let slot0 = state.vcpu_slot(0).unwrap();
 
         slot0.state.store(VCPU_STATE_PARKING, Ordering::Release);
-        assert!(!state.check_and_park_vcpu(0, || None, |_| true));
+        assert!(!state.check_and_park_vcpu(0, || None, || false, |_| true));
         assert_eq!(slot0.state.load(Ordering::Acquire), VCPU_STATE_RUNNING);
 
         request_park(&state, 0, 0);
-        assert!(!state.check_and_park_vcpu(0, || None, |_| true));
+        assert!(!state.check_and_park_vcpu(0, || None, || false, |_| true));
         assert_eq!(slot0.state.load(Ordering::Acquire), VCPU_STATE_RUNNING);
         assert_eq!(slot0.yield_count.load(Ordering::Relaxed), 0);
     }
 
     /// Losing `pylond` wakes a vCPU parked in the VMM, which runs on.
+    /// A signal the run loop has to act on, such as a pause, ends a park in the VMM early with
+    /// the vCPU still `PARKED`, so Cloud Hypervisor's pause gets its answer. The park goes on
+    /// afterwards, and only `pylond`'s wake lets the vCPU run (`spec/12-snapshot-restore.md`
+    /// §3.2).
+    #[test]
+    fn test_a_pause_interrupts_a_park_in_the_vmm_and_the_park_goes_on() {
+        use std::os::unix::thread::JoinHandleExt;
+        use std::sync::mpsc::{self, RecvTimeoutError};
+
+        extern "C" fn handle_signal(_: i32, _: *mut libc::siginfo_t, _: *mut libc::c_void) {}
+        register_signal_handler(SIGRTMIN(), handle_signal).unwrap();
+        let state = running_vcpu0_state();
+        let slot0 = state.vcpu_slot(0).unwrap();
+        let pausing = Arc::new(AtomicBool::new(false));
+        request_park(&state, 0, 0);
+
+        let (tx, rx) = mpsc::channel();
+        let worker = {
+            let (state, pausing) = (Arc::clone(&state), Arc::clone(&pausing));
+            thread::spawn(move || {
+                let interrupted = || pausing.load(Ordering::SeqCst);
+                assert!(state.check_and_park_vcpu(0, || None, interrupted, |_| false));
+                tx.send("park ended").unwrap();
+                // The run loop pauses here, then goes on with the park before KVM_RUN.
+                while !state.continue_park_in_vmm(0, interrupted) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                tx.send("may run").unwrap();
+            })
+        };
+        for _ in 0..200 {
+            if slot0.state.load(Ordering::Acquire) == VCPU_STATE_PARKED {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(slot0.state.load(Ordering::Acquire), VCPU_STATE_PARKED);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(50)),
+            Err(RecvTimeoutError::Timeout)
+        );
+
+        // A pause: the flag, then the signal, as `CpuManager::pause` sends them.
+        pausing.store(true, Ordering::SeqCst);
+        // SAFETY: the worker thread is running, and its handler for the signal is installed.
+        unsafe { libc::pthread_kill(worker.as_pthread_t() as _, SIGRTMIN()) };
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)), Ok("park ended"));
+        assert_eq!(slot0.state.load(Ordering::Acquire), VCPU_STATE_PARKED);
+
+        // After the resume, the vCPU stays parked until `pylond` wakes it.
+        pausing.store(false, Ordering::SeqCst);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(50)),
+            Err(RecvTimeoutError::Timeout)
+        );
+        assert_eq!(slot0.state.load(Ordering::Acquire), VCPU_STATE_PARKED);
+        state.wake_vcpu(0).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)), Ok("may run"));
+        worker.join().unwrap();
+        assert_eq!(slot0.state.load(Ordering::Acquire), VCPU_STATE_RUNNING);
+        // The park was counted once.
+        assert_eq!(slot0.yield_count.load(Ordering::Relaxed), 1);
+    }
+
     #[test]
     fn test_losing_pylond_wakes_a_vcpu_parked_in_the_vmm() {
         let state = running_vcpu0_state();
@@ -2086,7 +2217,7 @@ mod tests {
         request_park(&state, 0, 0);
         let worker = {
             let state = Arc::clone(&state);
-            thread::spawn(move || state.check_and_park_vcpu(0, || None, |_| false))
+            thread::spawn(move || state.check_and_park_vcpu(0, || None, || false, |_| false))
         };
         for _ in 0..200 {
             if slot0.state.load(Ordering::Acquire) == VCPU_STATE_PARKED {
@@ -2111,7 +2242,7 @@ mod tests {
         state.set_managed();
         let slot0 = state.vcpu_slot(0).unwrap();
         request_park(&state, 0, 0);
-        assert!(state.check_and_park_vcpu(0, || None, |_| true));
+        assert!(state.check_and_park_vcpu(0, || None, || false, |_| true));
         assert_eq!(slot0.state.load(Ordering::Acquire), VCPU_STATE_PARKED);
 
         // vCPU 0 is this thread, whose `SIGRTMIN` handler does nothing.
@@ -2120,6 +2251,7 @@ mod tests {
         assert!(state.check_and_park_vcpu(
             0,
             || None,
+            || false,
             |op| {
                 ops.push(op);
                 true
@@ -2274,6 +2406,7 @@ mod tests {
             state.check_and_park_vcpu(
                 0,
                 || None,
+                || false,
                 |op| {
                     ops.push(op);
                     true
@@ -2317,20 +2450,20 @@ mod tests {
         let state = running_vcpu0_state_parking_in_kvm();
         let slot0 = state.vcpu_slot(0).unwrap();
         request_park(&state, 0, 0);
-        assert!(state.check_and_park_vcpu(0, || None, |_| true));
+        assert!(state.check_and_park_vcpu(0, || None, || false, |_| true));
         assert_eq!(slot0.state.load(Ordering::Acquire), VCPU_STATE_PARKED);
         let yields = slot0.yield_count.load(Ordering::Relaxed);
 
         // KVM woke the vCPU, and the guest's park thread asks to park: the doorbell's exit
         // finds the vCPU parked already, with no new park counted.
         slot0.state.store(VCPU_STATE_PARKING, Ordering::Release);
-        assert!(!state.check_and_park_vcpu(0, || None, |_| true));
+        assert!(!state.check_and_park_vcpu(0, || None, || false, |_| true));
         assert_eq!(slot0.state.load(Ordering::Acquire), VCPU_STATE_PARKED);
         assert_eq!(slot0.yield_count.load(Ordering::Relaxed), yields);
 
         // A core assignment still ends the park.
         state.wake_vcpu(0).unwrap();
-        assert!(state.check_and_park_vcpu(0, || None, |_| true));
+        assert!(state.check_and_park_vcpu(0, || None, || false, |_| true));
         assert_eq!(slot0.state.load(Ordering::Acquire), VCPU_STATE_RUNNING);
     }
 
@@ -2345,7 +2478,7 @@ mod tests {
             .store(1, Ordering::Release);
         slot0.park_on_boot.store(1, Ordering::Release);
         request_park(&state, 0, u64::MAX);
-        assert!(state.check_and_park_vcpu(0, || None, |_| true));
+        assert!(state.check_and_park_vcpu(0, || None, || false, |_| true));
         assert_eq!(slot0.state.load(Ordering::Acquire), VCPU_STATE_PARKED);
         assert!(!state.park_bounds[0].timer.get().unwrap().is_armed());
 
@@ -2354,6 +2487,7 @@ mod tests {
         assert!(!state.check_and_park_vcpu(
             0,
             || None,
+            || false,
             |op| {
                 ops.push(op);
                 true
@@ -2369,7 +2503,7 @@ mod tests {
         request_park(&state, 0, 0);
 
         for refused in [KvmParkOp::InterruptsEnabled, KvmParkOp::Halt] {
-            assert!(!state.check_and_park_vcpu(0, || None, |op| op != refused));
+            assert!(!state.check_and_park_vcpu(0, || None, || false, |op| op != refused));
             assert_eq!(slot0.state.load(Ordering::Acquire), VCPU_STATE_RUNNING);
             assert_eq!(slot0.revoke_requested.load(Ordering::Acquire), 1);
             assert_eq!(slot0.yield_count.load(Ordering::Relaxed), 0);
@@ -2382,12 +2516,12 @@ mod tests {
         let slot0 = state.vcpu_slot(0).unwrap();
 
         // Without a revocation or a request from the guest, nothing happens.
-        assert!(!state.check_and_park_vcpu(0, || None, |_| false));
+        assert!(!state.check_and_park_vcpu(0, || None, || false, |_| false));
 
         // A revocation still inside its grace period leaves the vCPU running and the
         // request pending.
         request_park(&state, 0, u64::MAX);
-        assert!(!state.check_and_park_vcpu(0, || None, |_| false));
+        assert!(!state.check_and_park_vcpu(0, || None, || false, |_| false));
         assert_eq!(slot0.state.load(Ordering::Acquire), VCPU_STATE_RUNNING);
         assert_eq!(slot0.revoke_requested.load(Ordering::Acquire), 1);
         assert_eq!(slot0.yield_count.load(Ordering::Relaxed), 0);
@@ -2738,6 +2872,7 @@ mod tests {
                 if state_vcpu.check_and_park_vcpu(
                     0,
                     || read_guest_tsc_deadline(vcpu.as_ref()),
+                    || false,
                     |_| false,
                 ) {
                     break;
@@ -2873,6 +3008,7 @@ mod tests {
                     state_vcpu.check_and_park_vcpu(
                         0,
                         || read_guest_tsc_deadline(vcpu.as_ref()),
+                        || false,
                         |_| false,
                     );
                 }
@@ -3152,6 +3288,7 @@ mod tests {
             assert!(state_vcpu.check_and_park_vcpu(
                 0,
                 || read_guest_tsc_deadline(vcpu.as_ref()),
+                || false,
                 |_| false
             ));
 
