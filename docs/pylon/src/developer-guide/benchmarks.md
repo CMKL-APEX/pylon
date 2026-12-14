@@ -65,11 +65,12 @@ computed the same checksum.
 **What it does and doesn't show.** The Pylon column is the time to wake
 and park threads through the real engine and `eventfd`s on a busy host.
 Pylon's latency budget is a few microseconds, and 138 µs is far above
-it. The reason hasn't been investigated
-([#54](https://github.com/CMKL-APEX/pylon/issues/54)): thread scheduling without
-`scx_pylon` assignments for these worker threads, the engine sharing
-CPUs with the workload, and the benchmark's own polling are all
-candidates. The ACPI column is mostly the injected delays, so the ratio
+it. This build's engine predates the fixes found with real VMs
+([#54](https://github.com/CMKL-APEX/pylon/issues/54)), and threads
+standing in for vCPUs don't park inside KVM, so the figure no longer
+describes a handoff. See
+[Where an x86 handoff goes](#where-an-x86-handoff-goes-measured-2026-12)
+for the breakdown with real VMs. The ACPI column is mostly the injected delays, so the ratio
 between the columns follows from the model's assumptions. Don't quote it
 as a measured speed-up.
 
@@ -369,6 +370,79 @@ exit and the first handler's return, and inflated it.
   CPU to a vCPU thread for 20 ms, 1–2 times per trace, which
   [#105](https://github.com/CMKL-APEX/pylon/pull/105) fixes.
 
+## Where an x86 handoff goes (measured, 2026-12)
+
+[#54](https://github.com/CMKL-APEX/pylon/issues/54). **Setup:** a
+bare-metal x86_64 host (AMD EPYC 7282, Zen 2, 16 cores with SMT, Ubuntu
+7.0.0-44 kernel) and the aarch64 reference host for comparison. Both ran
+the overcommit benchmark of the next section: two 4-vCPU guests without
+`pv-pylon`, parking inside KVM. Host traces used tracepoints only, and
+followed each signal to a vCPU thread until its next `KVM_RUN`.
+
+**A wake is 3–6 times slower at every step on x86.** p50, `pipes`:
+
+| Step of a wake | x86 | aarch64 |
+|---|---|---|
+| Signal → vCPU thread on a CPU | 7.6 µs | 1.6 µs |
+| On a CPU → `KVM_RUN` returns | 10.0 µs | 4.5 µs |
+| `KVM_RUN` returns → signal handler returns | 5.2 µs | 1.0 µs |
+| → wake `eventfd` read | +4.1 µs | +1.1 µs |
+| `eventfd` read → `KVM_SET_MP_STATE` returns | 5.8 µs | 0.9 µs |
+| Signal → next `KVM_RUN` | 35 µs | 9.5 µs |
+
+The sibling hyperthread was idle at every wake. The `performance`
+governor and a 10 µs PM QoS limit changed nothing. What's left is the
+host's cost per system call and per exit. The likely cause is the
+speculative-execution mitigations for this CPU, which add work to each
+return to user space. That isn't confirmed: it needs a reboot with them
+turned off.
+
+**A park waited for its CPU, then for the guest.**
+- Before [#154](https://github.com/CMKL-APEX/pylon/pull/154), the
+  donor was usually already preempted behind a woken vCPU's 100 µs
+  turn when `pylond` revoked its core. `scx_pylon` now runs a revoked
+  owner first, and `pylond` kicks its CPU when it starts the
+  revocation. In `pipes`, that brought handoffs without park from 75%
+  to 57% and the mean handoff from 97 to 92 µs, at the same throughput.
+- After #154, 71% of revocations in `pipes` ended in a handoff without
+  park. On x86_64, the VMM doesn't park a vCPU while guest interrupts
+  are off ([spec 08 §3.4](https://github.com/CMKL-APEX/pylon/blob/main/spec/08-park-in-kvm.md#34-forced-park-with-interrupts-disabled-x86_64)),
+  and each refused try costs the vCPU an exit and an entry, about 20 µs
+  on this host. Two or three tries use up the 50 µs forced handoff. The
+  guest's instruction pointer at 6,809 refusals was spread across the
+  guest scheduler, context switch, FPU restore, and system call entry
+  and exit, which Linux runs with interrupts off. No single loop
+  caused it.
+- No donor parked cooperatively within the 8 µs grace, and a 40 µs
+  grace only made handoffs later. The cooperative-park interrupt and
+  halt polling (already 0) weren't the cause.
+
+| Revocations, `pipes`, after #154 | Share | Request → handoff, p50 |
+|---|---|---|
+| Handed over without park, every park refused | 71% | 58 µs |
+| Parked without a refusal | 24% | 41 µs |
+| Parked after one refusal | 2% | 58 µs |
+
+So an x86 handoff is about 8 µs of grace, about 50 µs of refused parks
+or the forced handoff, and a 35 µs wake: the 66–92 µs mean of
+`pylond`'s histograms. On the aarch64 reference host it is 25–35 µs.
+
+**A shorter forced handoff isn't the fix.** Two runs of each scenario,
+`--force-handoff-us` 50 against 20:
+
+| Scenario | Mean handoff | Handoffs without park | Throughput, latency |
+|---|---|---|---|
+| `pipes` | 88 → 66 µs | 52% → 86% | same |
+| `independent`, `spinlock`, `barrier` | 66–69 → 64–68 µs | 1% → 32–41% | same |
+| `noisy` | 85 → 67–80 µs | 9–18% → 90–97% | `pingpong` p99 within noise |
+| `noisy`, donor VM with one core | 76 → 68 µs | 8–10% → 78–79% | `pingpong` p99 212/214 → 235/316 µs |
+
+The default stays at 50 µs
+([Troubleshooting](../operator-guide/troubleshooting.md#handoffs-without-park-are-above-zero)).
+What would shorten x86 handoffs further: a lower cost per exit on the
+host, and parking a vCPU with interrupts off, which spec 08 §3.4 rules
+out because KVM doesn't wake such a vCPU for an interrupt.
+
 ## Pylon against upstream Cloud Hypervisor under overcommit (measured, 2026-11-15)
 
 The suite in `pylon/bench/overcommit/` (see its `README.md`). Two
@@ -569,8 +643,10 @@ be claimed:
 - The engine's sweep time, by number of VMs.
 - Handoff latency without `scx_pylon`, and on an Intel host (above:
   AMD, with `scx_pylon`).
-- The rest of a forced park's 45 µs
-  ([#54](https://github.com/CMKL-APEX/pylon/issues/54)).
+- Whether the host's speculative-execution mitigations explain the
+  x86 cost per exit
+  ([#54](https://github.com/CMKL-APEX/pylon/issues/54)): it needs a
+  reboot with them turned off.
 - Loads whose threads sleep instead of spinning while they wait, and
   guests that load `pv-pylon`, in the overcommit suite.
 - For parking inside KVM: wake-to-run latency for IPIs to parked vCPUs,
