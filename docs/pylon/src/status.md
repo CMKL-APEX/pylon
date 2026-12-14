@@ -57,13 +57,16 @@ But:
   So forced parks stay the default, as in v0.0.8. This was measured on
   Zen 2 only, which needs some of the costliest x86 mitigations; newer
   x86 CPUs may do better and are still to be measured.
-- **Handoffs take about 100–125 µs.** On bare metal, from a revocation
+- **Handoffs are slow on x86_64.** On bare metal, from a revocation
   request to the recipient vCPU running takes 100–126 µs at the median
   ([#53](https://github.com/CMKL-APEX/pylon/issues/53); see
   [Performance and benchmarks](developer-guide/benchmarks.md#handoff-latency-between-real-vms-measured-2026-11-13)),
-  against a 3–6 µs target. Most of it is the VMM's 40–60 µs to park or
-  wake a vCPU after a signal, which isn't explained yet
-  ([#54](https://github.com/CMKL-APEX/pylon/issues/54)).
+  against a 3–6 µs target. After the fixes of
+  [#54](https://github.com/CMKL-APEX/pylon/issues/54) the mean is 66–92
+  µs. Each exit and system call costs 3–6 times as much on that host as
+  on the aarch64 reference host, and the VMM doesn't park a vCPU while
+  guest interrupts are off, which context-switching guests often have
+  ([benchmarks](developer-guide/benchmarks.md#where-an-x86-handoff-goes-measured-2026-12)).
 - **Overcommit costs loads that don't wait on each other.** Against
   upstream Cloud Hypervisor sharing the same CPUs, Pylon does 3.2 times
   the work at a spinning barrier, but 17–22% less with independent
