@@ -977,7 +977,7 @@ pub async fn run_prometheus_server(
                         let histograms: [MetricHistogram; 3] = [
                             (
                                 "pylon_vm_park_latency_microseconds",
-                                "Time from a revocation request to the donor vCPU parking",
+                                "Time from a revocation request to the donor vCPU parking, for donors that parked before the handoff (see pylon_vm_handoffs_without_park_total)",
                                 VmHandle::park_latency,
                             ),
                             (

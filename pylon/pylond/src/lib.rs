@@ -280,6 +280,7 @@ impl PcpuOwnerTable {
 
     /// Makes `pcpu_id` schedule again, so the owner just written runs there at once: an owner
     /// that is already runnable isn't enqueued again, and `scx_pylon` doesn't watch the table.
+    /// After `REVOKING` is set, the kick lets the donor run, so it can park.
     /// Does nothing without `scx_pylon`.
     #[inline]
     pub fn kick(&self, pcpu_id: usize) -> io::Result<()> {
