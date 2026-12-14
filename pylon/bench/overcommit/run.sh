@@ -17,6 +17,8 @@
 #   AGENT          pylon-guest-agent binary
 #   IMAGE          guest image, a path on the test host
 #   FIRMWARE       firmware, a path on the test host
+#   LOAD_BIN       the load program, already built for the test host's
+#                  architecture [built here from workload.c]
 #   OUT            local directory for the results [./results]
 #   REPS           runs of each scenario and system [2]
 #   SCENARIOS      comma-separated, from the list below [all]
@@ -44,7 +46,11 @@ PASS=(CPUS VCPUS MEMORY PYLON1 PYLON2 PYLOND_ARGS STOP_SERVICE WARMUP SECONDS_RU
 
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
-cc -O2 -static -pthread -o "$stage/pylon-overcommit-load" "$H/workload.c"
+if [ -n "${LOAD_BIN:-}" ]; then
+    cp "$LOAD_BIN" "$stage/pylon-overcommit-load"
+else
+    cc -O2 -static -pthread -o "$stage/pylon-overcommit-load" "$H/workload.c"
+fi
 
 run_one() { # scenario system rep load1 load2
     local dir="$OUT/$1/$2-$3" vmm env=() v remote

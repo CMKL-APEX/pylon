@@ -8,7 +8,10 @@
 # the seed's `load` file. Every line goes to the serial console with a
 # PYLONBENCH prefix, which host.sh waits for and summarize.py reads.
 seed=/mnt/seed
-out() { echo "PYLONBENCH $*" >/dev/ttyS0; }
+# The serial console: an 8250 on x86_64, a PL011 on aarch64.
+tty=/dev/ttyS0
+[ "$(uname -m)" = aarch64 ] && tty=/dev/ttyAMA0
+out() { echo "PYLONBENCH $*" >"$tty"; }
 
 if [ -f "$seed/pylon-guest-agent" ]; then
     cp "$seed/pylon-guest-agent" /usr/local/bin/ && chmod +x /usr/local/bin/pylon-guest-agent
