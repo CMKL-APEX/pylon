@@ -58,8 +58,8 @@ donor's vCPU thread and the VMM parks it.
 
 ## Handoffs without park are above zero
 
-`pylond` gave a core away because the donor hadn't parked 50 µs after
-it was first signalled. `pylond` keeps signalling that donor until it
+`pylond` gave a core away because the donor hadn't parked
+`--force-handoff-us` (50 µs by default) after it was first signalled. `pylond` keeps signalling that donor until it
 parks, at intervals that double up to 1 ms. Check:
 
 - **The VMM is a version from before `kick_signal`.** Such a VMM
@@ -70,7 +70,19 @@ parks, at intervals that double up to 1 ms. Check:
   device exit. The donor parks at its next exit; look at the VMM's log.
 - **The VM parks inside KVM and the guest has interrupts disabled**
   (x86_64). The VMM doesn't park such a vCPU until the guest enables
-  them again.
+  them again. Guests that switch tasks often, such as pipe or message
+  passing loads, run with interrupts off much of the time, so on x86_64
+  hosts most of their revocations can end this way
+  ([#54](https://github.com/CMKL-APEX/pylon/issues/54)).
+
+On such a host, a lower `--force-handoff-us` shortens handoffs. On a
+bare-metal AMD EPYC host with two 4-vCPU guests running pipe pairs, 20
+µs instead of 50 brought the mean handoff from 88 to 66 µs, with the
+same throughput. Other loads gained little, because their donors already
+park within 50 µs. Don't lower it on hosts that run VMs with a single
+core (`max_cores=1`): in the same test, a latency-sensitive guest limited
+to one core had a 10–50% higher p99 latency at 20 µs. A donor handed over
+before it parks has to wait for a shared turn to finish parking.
 
 ## vCPUs beyond `initial_active_vcpus` never park
 

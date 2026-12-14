@@ -537,3 +537,11 @@ forced park, which is honest about the current state, and the metrics show it.
   VM, and a per-VM value would let one VM's policy delay another's
   handoff. On bare metal a forced park takes 55–67 µs at the median
   (§S6), so most donors park inside the bound.
+  *Default kept at 50 µs on x86_64 (#54, 2026-12):* in context-switch-heavy
+  guests most x86_64 forced parks are refused while guest interrupts are
+  off (spec 08 §3.4), and donors miss the bound. On a bare-metal AMD EPYC
+  7282 host with #154, 20 µs cut the `pipes` mean handoff from 88 to 66
+  µs at the same throughput, and changed little in the other overcommit
+  scenarios. With a single-core donor VM, `pingpong` p99 rose from
+  212/214 µs to 235/316 µs over two runs each. The option is documented
+  for x86_64 hosts instead.
