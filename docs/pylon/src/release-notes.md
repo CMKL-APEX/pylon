@@ -1,5 +1,79 @@
 # Release notes
 
+## v0.0.11
+
+Adds an opt-in adaptive mode for `pylond`'s engine, which sleeps when
+it has nothing to do instead of keeping a CPU busy, and fixes a race
+that could leave a vCPU parked on a core it had been given. The
+default engine mode is still `poll`, so a host that doesn't set
+`--engine-mode` runs as before.
+
+### Changes since v0.0.10
+
+- **`--engine-mode adaptive`** ([spec
+  11](https://github.com/CMKL-APEX/pylon/blob/main/spec/11-adaptive-engine.md),
+  [#142](https://github.com/CMKL-APEX/pylon/issues/142)). The engine
+  sweeps while a handoff is in flight, and otherwise sleeps until its
+  next deadline, at most `--engine-fallback-us` (500 µs) after the last
+  sweep. The VMM wakes it by a doorbell when a vCPU runs or parks, and
+  `scx_pylon` wakes it when it marks a parked vCPU woken. On bare
+  metal, against `poll`:
+  - work per second on every overcommit scenario is at most 1% below
+    `poll`'s, on x86_64 and on aarch64;
+  - `pylond` uses 0.02–0.05 CPUs instead of 1.00, and the engine is
+    busy 0.3–1.4% of the time, or about 10% under the `pipes` load on
+    x86_64.
+
+  It is experimental; see the known limits below. The new options
+  (`--engine-fallback-us`, `--engine-spin-us`, `--engine-linger-us`,
+  `--engine-resume-latency-us`) are in the [`pylond`
+  reference](reference/pylond.md), and the new metrics
+  (`pylon_engine_busy_seconds_total`, `pylon_engine_sweeps_total`,
+  `pylon_engine_sleep_seconds_total`, `pylon_engine_wakeups_total` and
+  `pylon_engine_wake_latency_microseconds`) are in the [metrics
+  reference](reference/metrics.md).
+- **A vCPU that parked as it got its core no longer keeps it**
+  ([#145](https://github.com/CMKL-APEX/pylon/pull/145)). If `pylond`
+  gave a running vCPU a core just as the vCPU parked, the core stayed
+  assigned to it and the vCPU was never woken. Now `pylond` takes the
+  core back and wakes the vCPU at the next assignment. This affected
+  `poll` mode too.
+- **`pylond` stops in order on `SIGTERM` and `SIGINT`**
+  ([#146](https://github.com/CMKL-APEX/pylon/pull/146)). Before,
+  either signal ended it at once, without its normal shutdown.
+- **The overcommit benchmark runs on aarch64 hosts**
+  ([#150](https://github.com/CMKL-APEX/pylon/pull/150)).
+- **`serde_json` 1.0.157** ([#153](https://github.com/CMKL-APEX/pylon/pull/153))
+  fixes three advisories in 1.0.154 (RUSTSEC-2026-0649, -0650 and
+  -0659), among them a stack overflow when parsing deeply nested
+  input.
+
+### Compatibility
+
+The shared-page ABI version, the host page version and the `--pylon`
+options are unchanged, so any mix of v0.0.10's and this release's
+`pylond`, VMM and guest side works:
+
+- **An older VMM with this `pylond`** doesn't take the engine's
+  doorbell. In adaptive mode, the engine notices that VM's changes at
+  the fallback sweep, within 500 µs.
+- **This VMM with an older `pylond`** gets no doorbell and never rings
+  it.
+
+### Known limits added
+
+- **Adaptive mode is opt-in** until its bare-metal results meet the
+  targets in spec 11 §8. On x86_64, deadlines are 12–28 µs late at
+  p99 against a 10 µs target, and the `noisy` load's round trip takes
+  about 30 µs longer than with `poll`. A latency-sensitive host can add
+  `--engine-linger-us 200`, which closes that gap for about half the
+  engine's CPU.
+- **A hostile guest flooding the doorbell** is covered by a unit test,
+  not by a run on real hardware: the VMM rings at most twice per core
+  `pylond` gives a vCPU, and a ring wakes at most one sweep.
+
+The known limits of v0.0.9 and v0.0.8 below still apply.
+
 ## v0.0.10
 
 A small release for 6.17 hosts. Nothing changes in the shared-page ABI,
@@ -236,5 +310,5 @@ See [Status and roadmap](status.md) for what works and what doesn't.
 - **A VM with no core isn't woken by arriving packets**
   ([#57](https://github.com/CMKL-APEX/pylon/issues/57)).
 
-The next release, `v0.0.11`, is tracked on its
-[milestone](https://github.com/CMKL-APEX/pylon/milestone/4).
+The next release, `v0.0.12`, is tracked on its
+[milestone](https://github.com/CMKL-APEX/pylon/milestone/5).
