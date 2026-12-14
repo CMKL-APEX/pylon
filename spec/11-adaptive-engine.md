@@ -307,6 +307,11 @@ of three runs had a worse p99 (385–407 µs against 311–338 µs).
 The period with `poll` itself moved by about 30 µs between sessions,
 so only compare rows measured together.
 
+This was measured on x86_64. On the aarch64 reference host (A6, §8),
+`noisy`'s round trip is about 22 µs at p50 in every mode, and
+lingering for 200 µs gained nothing: a mean period of 1143 µs against
+1130 µs at 0 and 1132 µs with `poll`, for 0.28 CPUs instead of 0.03.
+
 ## 4. Component Changes
 
 ### 4.1 `pylond` (`pylon/pylond/src/engine.rs`, `main.rs`, `control.rs`)
@@ -365,11 +370,14 @@ so only compare rows measured together.
   tests with a fake clock).
 - **V3. Wake latency.** On bare metal, the time from a deadline, a
   doorbell or a BPF record to the start of the sweep: p50 and p99.
-  Target: p99 under 10 µs with the resume latency limited. Measured by
-  `pylon_engine_wake_latency_microseconds` for deadlines and
-  `pylon_engine_event_latency_microseconds` for `scx_pylon` records,
-  which carry `bpf_ktime_get_ns()`. A doorbell takes the same path in
-  the kernel (an `epoll` wake-up of the engine thread) and isn't timed.
+  Target: p99 under 10 µs for deadlines with the resume latency
+  limited. Measured by `pylon_engine_wake_latency_microseconds` for
+  deadlines and `pylon_engine_event_latency_microseconds` for
+  `scx_pylon` records, which carry `bpf_ktime_get_ns()`. A record
+  wakes the engine thread through the kernel, which took 6–23 µs at
+  p99 on both reference hosts (§8); it's measured and reported, not
+  held to 10 µs. A doorbell takes the same path in the kernel (an
+  `epoll` wake-up of the engine thread) and isn't timed.
 - **V4. Cost.** The overcommit suite, `poll` against `adaptive`:
   - work per second within 1% on every scenario;
   - `noisy`'s p50 and p99 within 5%;
@@ -439,6 +447,26 @@ SMT and `scx_pylon`:
   adds about 30 µs to a round trip that wakes vCPUs two or three
   times, which fits the 9–10 µs p50 from a `scx_pylon` record to the
   sweep (V3). Lingering (§3.10) closes it, at a cost in CPU.
+
+**After A6 (aarch64), the decision holds.** On a 20-core host without
+SMT, with `scx_pylon`, `WFET` for short waits and the defaults (500 µs
+fallback, no linger), the VMs on three performance cores and the
+engine on a fourth, three runs each:
+
+- V4: work per second is 99.5–101.5% of `poll`'s. Handoff, wake and
+  park match at p50; at p99, wake is up to 50 µs slower on `barrier`
+  and handoff 30 µs slower on `noisy`. `noisy`'s mean period is
+  1130 µs against 1132 µs with `poll`, and its round trip is about
+  22 µs at p50 in both modes, with no mix of fast and slow runs.
+- V5: the engine uses 0.02–0.03 CPUs and is busy 0.3% of the time
+  idle and 0.6–1.1% under load, `pipes` included.
+- V3: deadlines are 3–4 µs late at p50 and 6–7 µs at p99, which meets
+  the target. From a `scx_pylon` record to the sweep takes 3–4 µs at
+  p50 and 6–21 µs at p99 (`pipes` 6, `noisy` 11, `independent`,
+  `spinlock` and `barrier` 16–17, idle 21). Dropping the records the
+  engine had already acted on (§3.10) brought this back from tens of
+  µs; what remains is the kernel waking the engine thread, as on
+  x86_64 (14–23 µs).
 
 ## 9. Alternatives Considered
 
