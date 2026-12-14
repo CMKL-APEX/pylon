@@ -1942,13 +1942,15 @@ impl MatrixEngine {
                     .load(Ordering::Acquire);
                 donor_vm.request_park(donor_vcpu as usize, deadline_tsc);
                 // `scx_pylon` lets the donor park without a woken vCPU's turn cutting in. The
-                // handoff writes the recipient over it.
+                // handoff writes the recipient over it. The kick ends a woken vCPU's turn now:
+                // a donor preempted by one waited past the forced handoff (#54).
                 let (donor_tid, donor_flags) = self.pcpu_owners.read_owner(donor_pcpu);
                 self.pcpu_owners.write_owner(
                     donor_pcpu,
                     donor_tid,
                     donor_flags | PcpuOwnerFlags::REVOKING.bits(),
                 );
+                let _ = self.pcpu_owners.kick(donor_pcpu);
                 let _ =
                     self.write_vm_fd(donor_vm, || donor_vm.kick_revoke_irqfd(donor_vcpu as usize));
 

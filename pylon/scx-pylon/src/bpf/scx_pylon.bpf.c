@@ -1206,17 +1206,24 @@ void BPF_PROG(pylon_dispatch, s32 cpu, struct task_struct *prev)
      * The owner, or a woken vCPU, whose slice just ended is still @prev
      * here, not on its queue, so it counts as waiting, and keeps the CPU
      * when nothing else of its VM waits.
+     *
+     * An owner that pylond is revoking runs first, until it parks: pylond
+     * kicks the CPU when it starts the revocation. A woken vCPU's turn
+     * there kept a preempted owner waiting past the forced handoff, and it
+     * then parked later on another CPU (#54).
      */
     __u16 slot = owner_slot(cpu);
     __u32 owner = owner_tid(cpu);
+    bool revoking = is_revoking(cpu);
     bool prev_woken = slot < MAX_VM_SLOTS && woken_prev(prev, cpu, slot);
     bool share = slot < MAX_VM_SLOTS &&
                  (scx_bpf_dsq_nr_queued(PYLON_VM_DSQ + slot) > 0 || prev_woken);
-    u64 owner_slice = share            ? PYLON_SHARE_SLICE
+    u64 owner_slice = revoking          ? PYLON_OWNER_SLICE
+                      : share           ? PYLON_SHARE_SLICE
                       : host_owner(cpu) ? PYLON_HOST_SLICE
                                         : PYLON_OWNER_SLICE;
 
-    if (share && is_woken_turn(cpu, owner) && dispatch_woken(cpu, slot)) {
+    if (share && !revoking && is_woken_turn(cpu, owner) && dispatch_woken(cpu, slot)) {
         return;
     }
     if (cpu >= 0 && cpu < MAX_PCPUS && dispatch_owner(cpu, owner, prev, owner_slice)) {
@@ -1427,11 +1434,13 @@ struct pylon_kick_args {
 };
 
 /*
- * Run by pylond (BPF_PROG_RUN) after it gives @args->cpu to a new owner.
- * pylond writes the owner into the mmapped map, which no CPU watches, and a
- * new owner that is already runnable isn't enqueued again: without a kick,
- * @args->cpu would keep running the previous owner, or a vCPU sharing it,
- * until that blocks or its slice ends.
+ * Run by pylond (BPF_PROG_RUN) after it gives @args->cpu to a new owner, or
+ * starts to revoke it from its owner. pylond writes the owner into the
+ * mmapped map, which no CPU watches, and a new owner that is already
+ * runnable isn't enqueued again: without a kick, @args->cpu would keep
+ * running the previous owner, or a vCPU sharing it, until that blocks or its
+ * slice ends. A revoked owner would likewise wait for a sharing vCPU's turn
+ * to end before it could park.
  */
 SEC("syscall")
 int pylon_kick_owner(struct pylon_kick_args *args)
