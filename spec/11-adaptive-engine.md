@@ -12,7 +12,7 @@ pausing `SWEEP_INTERVAL_NS` (333 ns) between sweeps with `TPAUSE` or
 `WFET`. The CPU is fully busy at all times, whether or not there is
 anything to do: `pylond` uses 1.01 CPUs in every overcommit run.
 
-A measurement (branch `pylon/engine-idle-measure`,
+A measurement (tag `archive/engine-idle-measure`,
 `pylon/bench/overcommit/engine-idle/`) counted what the sweeps do. It
 ran the five overcommit scenarios on a nested test VM, two 4-vCPU VMs
 on three CPUs, at sweep intervals of 333 ns, 10, 50 and 100 µs, twice:
