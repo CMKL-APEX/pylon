@@ -30,12 +30,15 @@ as Pylon VMs, but a Pylon VM can't be checkpointed today:
   the guest at `0xFEDF_0000` from a `memfd`, outside `GuestMemory`
   (`PylonVmmState::setup_gpa_mapping`), so the memory files don't hold
   it.
-- **A VM with vCPUs parked in the VMM can't be paused** (from reading
-  the code; to verify, §6 V1). `CpuManager::pause` signals each vCPU
-  thread and waits until each one reports itself paused. A vCPU parked
-  with `park=vmm` blocks in `PylonVmmState::park_vcpu`, reading its wake
-  `EventFd`, and retries when the signal interrupts the read. It never
-  returns to the run loop, so the pause waits for ever. glidex uses
+- **A VM with vCPUs parked in the VMM can't be paused, and trying stops
+  it** (V1, measured). `CpuManager::pause` signals each vCPU thread and
+  gives up after a second without an answer. A vCPU parked with
+  `park=vmm` waits in `PylonVmmState::park_vcpu` on its wake `EventFd`
+  through `EventFd::read`, whose `read_exact` retries a read that a
+  signal interrupts, so the thread never sees the pause. The pause fails
+  with "Timeout when waiting for signal to be acknowledged", and the
+  vCPUs that did pause stay paused: the VM is still `Running`, so
+  `vm.resume` is refused, and only killing the VMM ends it. glidex uses
   `park=vmm` on every host without `scx_pylon`, which is all of its
   hosts today.
 - **A vCPU parked inside KVM is halted although the guest never halted
@@ -94,12 +97,16 @@ object with `PylonConfig`'s fields (`socket`, `gpa`,
 
 ### 3.2 Pausing with parked vCPUs
 
-A vCPU parked in the VMM counts as paused. When `park_vcpu`'s read is
-interrupted while the VM is pausing, the thread acknowledges the pause
-as the run loop would (`paused = true`), waits for the resume, and then
-goes back to waiting for its wake. It doesn't leave the park: it has no
-core, and `pylond` still treats it as parked. A wake that arrives during
-the pause stays in the `EventFd` and ends the park after the resume.
+A park in the VMM answers the run loop's signals. The wake `EventFd`
+is read once with `read(2)`, so a signal ends the wait. When the run
+loop has a pause, a kill or an unacknowledged NMI to act on, the park
+returns with the vCPU still `PARKED`. The loop acts on the signal as
+usual: for a pause, it re-enters `KVM_RUN` with `immediate_exit` to
+finish a pending MMIO or PIO exit, then waits for the resume. Before its
+next `KVM_RUN` it goes on with the park (`continue_park_in_vmm`). The
+vCPU doesn't leave the park: it has no core, and `pylond` still treats
+it as parked. A wake that arrives during the pause stays in the
+`EventFd` and ends the park after the resume.
 
 A vCPU parked inside KVM already leaves `KVM_RUN` on the pause signal,
 and the run loop pauses it before its next `KVM_RUN` (to verify, V1).
@@ -209,8 +216,15 @@ for Cloud Hypervisor.
 
 ## 6. Points to Verify
 
-- **V1** That a `park=vmm` VM with parked vCPUs can't be paused today,
-  and that a `park=kvm` one can.
+- **V1** *Answered (2026-12-14):* on a bare-metal AMD EPYC 7282 host,
+  one 4-vCPU VM with `initial_active_vcpus=1`, three vCPUs parked:
+  - `park=vmm` on `main`: the pause failed after 1.1 s and left the VM
+    stopped, as §1 says.
+  - `park=kvm`: two pauses returned in about 20 ms, and both resumes
+    worked.
+  - `park=vmm` with S1: two pauses returned in 21–26 ms. After each
+    resume, the three parked vCPUs were waiting on their wake `EventFd`
+    again.
 - **V2** That a vCPU saved as `RUNNABLE` resumes at the same instruction
   after a restore, on x86_64 and aarch64.
 - **V3** That a restored guest's `pylon-kick` driver keeps working:
@@ -225,8 +239,8 @@ for Cloud Hypervisor.
 ## 7. Implementation Steps
 
 One PR each:
-1. **S1, pause.** §3.2, with a unit test of `park_vcpu` and an
-   end-to-end test pausing a `park=vmm` VM with parked vCPUs (V1).
+1. **S1, pause.** §3.2, with a unit test of an interrupted park in the
+   VMM, and V1 on a real host.
 2. **S2, configuration.** §3.1: `VmConfig.pylon`, the state created at
    VM creation; no behaviour change for a boot.
 3. **S3, snapshot and restore.** §3.3, §3.4, §3.6, with unit tests of
@@ -236,7 +250,8 @@ One PR each:
 4. **S4, docs.** The book's *Status* and lifecycle notes, and the
    measurements of V5.
 
-S1 is useful alone: `vm.pause` of a `park=vmm` VM can hang today.
+S1 is useful alone: today, pausing a `park=vmm` VM with parked vCPUs
+stops it.
 
 ## 8. Alternatives Considered
 
