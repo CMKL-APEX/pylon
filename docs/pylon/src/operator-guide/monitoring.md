@@ -68,7 +68,7 @@ echo '{"action":"stats","vm_id":17}' | socat - UNIX-CONNECT:/run/pylon/pylond.so
 | `allocated_core_microseconds` | Total time managed CPUs have been assigned to this VM, in core-microseconds, since it registered. |
 | `cooperative_yields` | Revocations where the donor vCPU parked within the grace period. |
 | `forced_preemptions` | Revocations where the grace period ran out. `pylond` then signals the donor's vCPU thread so the VMM parks it. |
-| `handoffs_without_park` | Revocations where the donor still hadn't parked 50 µs after it was first signalled, so the core moved anyway. Should stay at 0. |
+| `handoffs_without_park` | Revocations where the donor still hadn't parked `--force-handoff-us` (50 µs by default) after it was first signalled, so the core moved anyway. Should stay near 0 on aarch64. On x86_64, a guest with interrupts off can't be parked, so it can be high there ([Troubleshooting](troubleshooting.md#handoffs-without-park-are-above-zero)). |
 | `runnable_threads` | What the guest last reported. `0` if nothing in the guest reports it. The guest agent doesn't count itself. |
 | `woken_shared_microseconds` | Time the VM's parked vCPUs spent woken by KVM while the VM owned a managed CPU, sharing it. Only for VMs that [park inside KVM](pylond.md#vms-that-park-inside-kvm) with `scx_pylon` attached; `0` otherwise. |
 | `woken_unowned_microseconds` | The same, while the VM owned no managed CPU, so its woken vCPUs ran on other CPUs. |
