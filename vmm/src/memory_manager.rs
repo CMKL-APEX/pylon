@@ -2302,7 +2302,9 @@ impl MemoryManager {
                 data.hotplug_slots.clone(),
                 data.selected_slot,
                 data.next_hotplug_slot,
-                None,
+                // Not part of guest RAM, so not in the snapshot's memory: `pylon-kick` saves
+                // the guest's part of it (`spec/12-snapshot-restore.md` §3.3).
+                pylon::setup_memory_region(&vm, &memory_slot_allocator).map_err(Error::Pylon)?,
             )
         } else {
             // Init guest memory

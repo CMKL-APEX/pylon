@@ -1627,7 +1627,7 @@ impl DeviceManager {
         }
 
         if let Some(pylon) = pylon::global_state() {
-            self.add_pylon_kick_device(&pylon)?;
+            self.add_pylon_kick_device(&pylon, snapshot)?;
         }
 
         #[cfg(feature = "ivshmem")]
@@ -5227,7 +5227,11 @@ impl DeviceManager {
 
     /// Adds the device that delivers Pylon revocations as interrupts
     /// (`spec/06-guest-kick-path.md` §4.2).
-    fn add_pylon_kick_device(&mut self, pylon: &PylonVmmState) -> DeviceManagerResult<()> {
+    fn add_pylon_kick_device(
+        &mut self,
+        pylon: &Arc<PylonVmmState>,
+        snapshot: Option<&Snapshot>,
+    ) -> DeviceManagerResult<()> {
         let id = String::from(PYLON_KICK_DEVICE_NAME);
         info!("Creating pylon-kick device {id}");
 
@@ -5239,6 +5243,7 @@ impl DeviceManager {
             pylon,
             self.msi_interrupt_manager.as_ref(),
             self.address_manager.vm.as_ref(),
+            snapshot_from_id(snapshot, id.as_str()),
         )
         .map_err(DeviceManagerError::PylonKickCreate)?;
         let device = Arc::new(Mutex::new(device));

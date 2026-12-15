@@ -25,7 +25,8 @@ use pylon_abi::clock::read_counter;
 use pylon_abi::{
     MAX_VCPUS, PCPU_UNASSIGNED, PYLON_DEFAULT_GPA, PYLON_HOST_PAGE_OFFSET, PYLON_SHARED_PAGE_SIZE,
     PYLON_SHM_FILE_SIZE, PylonHeader, PylonHostHeader, PylonHostPage, PylonHostVcpuSlot,
-    PylonSharedPage, PylonVcpuSlot, VCPU_STATE_PARKED, VCPU_STATE_PARKING, VCPU_STATE_RUNNING,
+    PylonSharedPage, PylonTelemetry, PylonVcpuSlot, VCPU_STATE_PARKED, VCPU_STATE_PARKING,
+    VCPU_STATE_RUNNING,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -69,6 +70,10 @@ static GLOBAL_PYLON_STATE: Mutex<Option<Arc<PylonVmmState>>> = Mutex::new(None);
 /// Errors associated with the Pylon VMM subsystem.
 #[derive(Debug, Error)]
 pub enum Error {
+    /// A snapshot's saved guest page isn't one.
+    #[error("Saved Pylon page has {0} bytes, expected {PYLON_SHARED_PAGE_SIZE}")]
+    SavedPageSize(usize),
+
     /// Failed to parse `--pylon` options.
     #[error("Error parsing --pylon options")]
     OptionParse(#[source] OptionParserError),
@@ -889,6 +894,57 @@ impl PylonVmmState {
     /// configuration; a state made without it parks in the VMM.
     pub fn park(&self) -> PylonPark {
         self.config.park.unwrap_or(PylonPark::Vmm)
+    }
+
+    /// The guest's page (`PylonSharedPage`), as `pylon-kick` saves it in a snapshot
+    /// (`spec/12-snapshot-restore.md` §3.3). The VM is paused, but `pylond` may still write its
+    /// own fields, which a restore doesn't keep.
+    pub fn guest_page_bytes(&self) -> Vec<u8> {
+        let base = self.shared_page.as_ptr().cast::<u8>();
+        (0..PYLON_SHARED_PAGE_SIZE)
+            // SAFETY: the mapping holds `PYLON_SHM_FILE_SIZE` bytes from `base`, and the guest
+            // page is the first `PYLON_SHARED_PAGE_SIZE` of them. The reads are volatile:
+            // another process may write the page meanwhile.
+            .map(|i| unsafe { ptr::read_volatile(base.add(i)) })
+            .collect()
+    }
+
+    /// Writes back what the guest wrote in a page saved by `guest_page_bytes`: its telemetry,
+    /// the heartbeat among it, and each vCPU's `in_critical_section`. Everything else stays as
+    /// `new` made it, as for a new VM under this configuration's `vm_id`
+    /// (`spec/12-snapshot-restore.md` §3.4). Called before the vCPU threads start.
+    pub fn restore_guest_page(&self, saved: &[u8]) -> result::Result<(), Error> {
+        if saved.len() != PYLON_SHARED_PAGE_SIZE {
+            return Err(Error::SavedPageSize(saved.len()));
+        }
+        let base = self.shared_page.as_ptr().cast::<u8>();
+        let restore = |offset: usize, len: usize| {
+            for (i, byte) in saved.iter().enumerate().skip(offset).take(len) {
+                // SAFETY: `i` is inside the guest page, which is inside the mapping. Volatile,
+                // as `pylond` may read the page meanwhile.
+                unsafe { ptr::write_volatile(base.add(i), *byte) };
+            }
+        };
+        restore(
+            mem::offset_of!(PylonSharedPage, telemetry),
+            mem::size_of::<PylonTelemetry>(),
+        );
+        for vcpu in 0..self.max_vcpus as usize {
+            restore(
+                mem::offset_of!(PylonSharedPage, vcpus)
+                    + vcpu * mem::size_of::<PylonVcpuSlot>()
+                    + mem::offset_of!(PylonVcpuSlot, in_critical_section),
+                1,
+            );
+        }
+        Ok(())
+    }
+
+    /// Whether `vcpu_id` is parked inside KVM. Read for a snapshot, once the VM is paused.
+    pub fn is_parked_in_kvm(&self, vcpu_id: u32) -> bool {
+        self.parked_in_kvm
+            .get(vcpu_id as usize)
+            .is_some_and(|parked| parked.load(Ordering::Acquire))
     }
 
     /// Returns a reference to the Pylon configuration.
@@ -1723,6 +1779,30 @@ pub fn check_and_park_vcpu(
         false
     }
 }
+
+/// Hook for `Vcpu::snapshot` (`vmm/src/cpu.rs`): saves a vCPU that Pylon parked inside KVM as
+/// runnable. Pylon halted it, not the guest, and the guest resumes at the same instruction. A
+/// restored copy saved halted would wait for an interrupt, unmanaged, with nothing to end the
+/// park (`spec/12-snapshot-restore.md` §3.3). The running VM isn't changed.
+#[cfg(all(feature = "kvm", any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub fn save_parked_vcpu_as_runnable(vcpu_id: u32, state: &mut hypervisor::CpuState) {
+    use hypervisor::kvm::{kvm_bindings, kvm_mp_state};
+
+    if !global_state().is_some_and(|pylon| pylon.is_parked_in_kvm(vcpu_id)) {
+        return;
+    }
+    #[allow(irrefutable_let_patterns, reason = "with KVM the only backend")]
+    if let hypervisor::CpuState::Kvm(state) = state {
+        let runnable = kvm_mp_state {
+            mp_state: kvm_bindings::KVM_MP_STATE_RUNNABLE,
+        };
+        state.mp_state = runnable;
+    }
+}
+
+/// Without KVM, no vCPU parks inside KVM.
+#[cfg(not(all(feature = "kvm", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+pub fn save_parked_vcpu_as_runnable(_vcpu_id: u32, _state: &mut hypervisor::CpuState) {}
 
 /// Hook for `CpuManager::shutdown` (`vmm/src/cpu.rs`): wakes any Pylon-parked vCPU threads.
 pub fn shutdown_all() {
