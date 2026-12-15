@@ -3706,6 +3706,7 @@ pub(crate) mod tests {
             tpm: None,
             landlock_enable: false,
             landlock_rules: None,
+            pylon: None,
             #[cfg(feature = "ivshmem")]
             ivshmem: None,
         })

@@ -113,7 +113,7 @@ use crate::vm_config::{
 };
 use crate::{
     CPU_MANAGER_SNAPSHOT_ID, DEVICE_MANAGER_SNAPSHOT_ID, GuestMemory, MEMORY_MANAGER_SNAPSHOT_ID,
-    MemoryZoneUpdateError, PciDeviceInfo, acpi, cpu,
+    MemoryZoneUpdateError, PciDeviceInfo, acpi, cpu, pylon,
 };
 
 /// Errors associated with VM management
@@ -213,6 +213,9 @@ pub enum Error {
 
     #[error("Memory manager error")]
     MemoryManager(#[source] MemoryManagerError),
+
+    #[error("Cannot set up Pylon")]
+    Pylon(#[source] pylon::Error),
 
     #[error("Cannot snapshot VM")]
     Snapshot(#[source] MigratableError),
@@ -1355,6 +1358,18 @@ impl Vm {
 
         #[cfg(not(target_arch = "riscv64"))]
         let timestamp = Instant::now();
+
+        // Before the memory manager maps Pylon's shared page.
+        {
+            let config = vm_config.lock().unwrap();
+            pylon::configure_for_vm(
+                config.pylon.as_ref(),
+                config.cpus.boot_vcpus,
+                config.cpus.max_vcpus,
+                hypervisor.hypervisor_type(),
+            )
+            .map_err(Error::Pylon)?;
+        }
 
         #[cfg(feature = "igvm")]
         let igvm_file = {

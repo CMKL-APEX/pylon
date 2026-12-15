@@ -18,8 +18,6 @@ use std::{fmt, io, mem, ptr, result};
 
 #[cfg(target_arch = "x86_64")]
 use hypervisor::arch::x86::{MsrEntry, msr_index};
-#[cfg(all(feature = "kvm", any(target_arch = "x86_64", target_arch = "aarch64")))]
-use hypervisor::kvm::KvmHypervisor;
 use hypervisor::{HypervisorType, MemoryVisibility, Vcpu, Vm};
 use log::{info, warn};
 use option_parser::{OptionParser, OptionParserError};
@@ -176,14 +174,17 @@ pub enum PylonPark {
 }
 
 impl PylonPark {
-    /// `Kvm` on x86_64 and aarch64 when KVM is available, which is the backend the VMM picks
-    /// first; `Vmm` elsewhere. On aarch64 it was verified with real guests on the reference
-    /// host (`spec/07-aarch64-support.md` A-T8).
-    pub fn host_default() -> Self {
+    /// The default for a VM on `hypervisor_type`: `Kvm` on KVM on x86_64 and aarch64, `Vmm`
+    /// elsewhere. On aarch64 it was verified with real guests on the reference host
+    /// (`spec/07-aarch64-support.md` A-T8). Chosen at VM creation, from the backend in use,
+    /// without a system call: a `pylon` object can be read on the API thread, whose seccomp
+    /// filter allows few.
+    pub fn for_hypervisor(hypervisor_type: HypervisorType) -> Self {
         #[cfg(all(feature = "kvm", any(target_arch = "x86_64", target_arch = "aarch64")))]
-        if KvmHypervisor::is_available().unwrap_or(false) {
+        if hypervisor_type == HypervisorType::Kvm {
             return PylonPark::Kvm;
         }
+        let _ = hypervisor_type;
         PylonPark::Vmm
     }
 }
@@ -209,8 +210,11 @@ impl fmt::Display for PylonPark {
     }
 }
 
-/// Configuration for the Pylon microsecond core arbitration subsystem (`--pylon`).
+/// Configuration for the Pylon microsecond core arbitration subsystem (`--pylon`). Fields
+/// missing from a serialized one, such as a `pylon` object in `vm.create`, take the command
+/// line's defaults.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PylonConfig {
     /// Optional path to the `pylond` control plane Unix socket (e.g., `/run/pylon/pylond.sock`).
     pub socket: Option<PathBuf>,
@@ -226,8 +230,25 @@ pub struct PylonConfig {
     pub priority_weight: u32,
     /// Identifier for this VM in `PylonHeader` and `pylond`.
     pub vm_id: u64,
-    /// Where a vCPU without a core waits (defaults to `PylonPark::host_default`).
-    pub park: PylonPark,
+    /// Where a vCPU without a core waits. `None` takes the default for the VM's hypervisor
+    /// (`PylonPark::for_hypervisor`), chosen when the VM is created.
+    pub park: Option<PylonPark>,
+}
+
+impl Default for PylonConfig {
+    /// The values `--pylon` takes when it doesn't set them.
+    fn default() -> Self {
+        PylonConfig {
+            socket: None,
+            gpa: PYLON_DEFAULT_GPA,
+            initial_active_vcpus: None,
+            min_cores: 1,
+            max_cores: None,
+            priority_weight: DEFAULT_PRIORITY_WEIGHT,
+            vm_id: 1,
+            park: None,
+        }
+    }
 }
 
 impl PylonConfig {
@@ -302,8 +323,7 @@ impl PylonConfig {
             .unwrap_or(1);
         let park = parser
             .convert::<PylonPark>("park")
-            .map_err(Error::OptionParse)?
-            .unwrap_or_else(PylonPark::host_default);
+            .map_err(Error::OptionParse)?;
 
         Ok(PylonConfig {
             socket,
@@ -540,7 +560,7 @@ impl PylonVmmState {
             slot.assigned_pcpu.store(PCPU_UNASSIGNED, Ordering::Release);
         }
 
-        let wake_flags = if config.park == PylonPark::Kvm {
+        let wake_flags = if config.park == Some(PylonPark::Kvm) {
             libc::EFD_NONBLOCK
         } else {
             0
@@ -613,7 +633,7 @@ impl PylonVmmState {
 
     /// Where vCPUs park, for logs.
     pub(crate) fn park_location(&self) -> &'static str {
-        match self.config.park {
+        match self.park() {
             PylonPark::Kvm => "inside KVM",
             PylonPark::Vmm => "in the VMM",
         }
@@ -687,7 +707,7 @@ impl PylonVmmState {
             if tid == 0 || host.state.load(Ordering::Acquire) != VCPU_STATE_PARKED {
                 continue;
             }
-            match self.config.park {
+            match self.park() {
                 PylonPark::Vmm => {
                     let _ = self.wake_vcpu(vcpu_id);
                 }
@@ -747,7 +767,7 @@ impl PylonVmmState {
             max_cores: self.config.max_cores.unwrap_or(self.max_vcpus),
             priority_weight: self.config.priority_weight,
             kick_signal: KICK_SIGNAL,
-            wake_by_signal: self.config.park == PylonPark::Kvm,
+            wake_by_signal: self.park() == PylonPark::Kvm,
             session: true,
         };
         let mut json_bytes =
@@ -857,6 +877,20 @@ impl PylonVmmState {
         Ok(Arc::new(region))
     }
 
+    /// Whether this state is the one a VM with `config` and these vCPU counts needs, as after
+    /// a reboot (`configure_for_vm`).
+    fn serves(&self, config: &PylonConfig, boot_vcpus: u32, max_vcpus: u32) -> bool {
+        self.config == *config
+            && self.boot_vcpus == boot_vcpus
+            && self.max_vcpus == max_vcpus.max(boot_vcpus)
+    }
+
+    /// Where a vCPU without a core waits. `configure_for_vm` sets the VM's default in the
+    /// configuration; a state made without it parks in the VMM.
+    pub fn park(&self) -> PylonPark {
+        self.config.park.unwrap_or(PylonPark::Vmm)
+    }
+
     /// Returns a reference to the Pylon configuration.
     pub fn config(&self) -> &PylonConfig {
         &self.config
@@ -957,7 +991,7 @@ impl PylonVmmState {
             host.park_on_boot.store(1, Ordering::Release);
             slot.park_on_boot.store(1, Ordering::Release);
         }
-        if self.config.park == PylonPark::Kvm {
+        if self.park() == PylonPark::Kvm {
             match ThreadTimer::new() {
                 Ok(timer) => {
                     let _ = self.park_bounds[vcpu_id as usize].timer.set(timer);
@@ -1102,7 +1136,7 @@ impl PylonVmmState {
         // park yet; `pylond` signals again (`spec/08-park-in-kvm.md` §3.4). Halting happens
         // before anything is published, so a failure leaves the vCPU running as if it hadn't
         // been asked.
-        if self.config.park == PylonPark::Kvm
+        if self.park() == PylonPark::Kvm
             && !(vcpu_op(KvmParkOp::InterruptsEnabled) && vcpu_op(KvmParkOp::Halt))
         {
             return false;
@@ -1135,7 +1169,7 @@ impl PylonVmmState {
         slot.state.store(VCPU_STATE_PARKED, Ordering::Release);
         self.notify_engine();
 
-        if self.config.park == PylonPark::Kvm {
+        if self.park() == PylonPark::Kvm {
             parked_in_kvm.store(true, Ordering::Relaxed);
             if decision != ParkDecision::Boot {
                 self.start_park_bound(vcpu_id);
@@ -1543,7 +1577,7 @@ pub fn check_hypervisor(hypervisor_type: HypervisorType) -> result::Result<(), E
     if cfg!(target_arch = "aarch64") && hypervisor_type == HypervisorType::Mshv {
         return Err(Error::UnsupportedHypervisor);
     }
-    check_park(state.config.park, hypervisor_type)
+    check_park(state.park(), hypervisor_type)
 }
 
 /// Whether `park` works on `hypervisor_type`.
@@ -1605,19 +1639,31 @@ pub fn configure_global(
     Ok(state)
 }
 
-/// Parses an optional `--pylon` argument string and installs the global `PylonVmmState`.
-pub fn parse_and_configure(
-    pylon_str: Option<&str>,
+/// Installs the process-global `PylonVmmState` for a VM about to be created, from its
+/// configuration (`VmConfig.pylon`): at boot, at a reboot and at a restore
+/// (`spec/12-snapshot-restore.md` §3.1). A reboot keeps the state: `pylond` and the
+/// `pylon-kick` device hold its `EventFd`s, and it is registered already. A VM without `pylon`
+/// has none.
+pub fn configure_for_vm(
+    config: Option<&PylonConfig>,
     boot_vcpus: u32,
     max_vcpus: u32,
-) -> result::Result<Option<PylonConfig>, Error> {
-    if let Some(s) = pylon_str {
-        let cfg = PylonConfig::parse(s)?;
-        configure_global(&cfg, boot_vcpus, max_vcpus)?;
-        Ok(Some(cfg))
-    } else {
-        Ok(None)
+    hypervisor_type: HypervisorType,
+) -> result::Result<(), Error> {
+    let Some(config) = config else {
+        clear_global_state();
+        return Ok(());
+    };
+    let mut config = config.clone();
+    config
+        .park
+        .get_or_insert(PylonPark::for_hypervisor(hypervisor_type));
+    if let Some(state) = global_state()
+        && state.serves(&config, boot_vcpus, max_vcpus)
+    {
+        return Ok(());
     }
+    configure_global(&config, boot_vcpus, max_vcpus).map(|_| ())
 }
 
 /// Returns the active global `PylonVmmState`, if `--pylon` was configured.
@@ -1642,7 +1688,7 @@ pub fn setup_memory_region(
     if let Some(state) = global_state() {
         let region = state.setup_gpa_mapping(vm, memory_slots)?;
         state.register();
-        if state.config.park == PylonPark::Kvm
+        if state.park() == PylonPark::Kvm
             && let Err(e) = vm.set_halt_poll_ns(PARK_IN_KVM_HALT_POLL_NS)
         {
             warn!("Pylon: failed to turn halt polling off: {e}");
@@ -1733,7 +1779,7 @@ mod tests {
         assert_eq!(cfg.max_cores, None);
         assert_eq!(cfg.priority_weight, DEFAULT_PRIORITY_WEIGHT);
         assert_eq!(cfg.vm_id, 1);
-        assert_eq!(cfg.park, PylonPark::host_default());
+        assert_eq!(cfg.park, None);
 
         let full = PylonConfig::parse(
             "socket=/run/pylon/pylond.sock,gpa=0xfedf0000,\
@@ -1747,19 +1793,27 @@ mod tests {
         assert_eq!(full.max_cores, Some(8));
         assert_eq!(full.priority_weight, 250);
         assert_eq!(full.vm_id, 42);
-        assert_eq!(full.park, PylonPark::Vmm);
+        assert_eq!(full.park, Some(PylonPark::Vmm));
         let kvm = PylonConfig::parse("park=kvm").unwrap();
-        assert_eq!(kvm.park, PylonPark::Kvm);
+        assert_eq!(kvm.park, Some(PylonPark::Kvm));
     }
 
     #[test]
     fn test_pylon_park_default_and_hypervisor_check() {
-        #[cfg(not(all(feature = "kvm", any(target_arch = "x86_64", target_arch = "aarch64"))))]
-        assert_eq!(PylonPark::host_default(), PylonPark::Vmm);
         #[cfg(all(feature = "kvm", any(target_arch = "x86_64", target_arch = "aarch64")))]
         assert_eq!(
-            PylonPark::host_default() == PylonPark::Kvm,
-            Path::new("/dev/kvm").exists()
+            PylonPark::for_hypervisor(HypervisorType::Kvm),
+            PylonPark::Kvm
+        );
+        #[cfg(not(all(feature = "kvm", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+        assert_eq!(
+            PylonPark::for_hypervisor(HypervisorType::Kvm),
+            PylonPark::Vmm
+        );
+        #[cfg(feature = "mshv")]
+        assert_eq!(
+            PylonPark::for_hypervisor(HypervisorType::Mshv),
+            PylonPark::Vmm
         );
 
         #[cfg(feature = "kvm")]
@@ -1775,6 +1829,42 @@ mod tests {
             ));
             check_park(PylonPark::Vmm, HypervisorType::Mshv).unwrap();
         }
+    }
+
+    /// `--pylon` is part of the VM's configuration, so a snapshot's `config.json` carries it,
+    /// and a `pylon` object missing fields takes `--pylon`'s defaults
+    /// (`spec/12-snapshot-restore.md` §3.1).
+    #[test]
+    fn test_pylon_config_serializes_and_takes_defaults() {
+        let cfg = PylonConfig::parse(
+            "socket=/run/pylon/pylond.sock,vm_id=42,initial_active_vcpus=1,min_cores=0,park=vmm",
+        )
+        .unwrap();
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert_eq!(serde_json::from_str::<PylonConfig>(&json).unwrap(), cfg);
+
+        assert_eq!(
+            serde_json::from_str::<PylonConfig>("{}").unwrap(),
+            PylonConfig::parse("").unwrap()
+        );
+        let fork: PylonConfig = serde_json::from_str(r#"{"vm_id": 7, "park": "kvm"}"#).unwrap();
+        assert_eq!(fork.vm_id, 7);
+        assert_eq!(fork.park, Some(PylonPark::Kvm));
+        assert_eq!(fork.gpa, PYLON_DEFAULT_GPA);
+        assert_eq!(fork.min_cores, 1);
+    }
+
+    /// A reboot keeps the VM's Pylon state; another configuration or vCPU count needs a new
+    /// one (`configure_for_vm`).
+    #[test]
+    fn test_pylon_state_serves_the_same_vm_only() {
+        let cfg = PylonConfig::parse("vm_id=3,park=vmm").unwrap();
+        let state = PylonVmmState::new(&cfg, 2, 4).unwrap();
+        assert!(state.serves(&cfg, 2, 4));
+        assert!(!state.serves(&cfg, 2, 3));
+        assert!(!state.serves(&cfg, 1, 4));
+        let other = PylonConfig::parse("vm_id=4,park=vmm").unwrap();
+        assert!(!state.serves(&other, 2, 4));
     }
 
     #[test]
@@ -1998,7 +2088,7 @@ mod tests {
         extern "C" fn handle_signal(_: i32, _: *mut libc::siginfo_t, _: *mut libc::c_void) {}
         register_signal_handler(SIGRTMIN(), handle_signal).unwrap();
         let mut cfg = PylonConfig::parse("park=vmm").unwrap();
-        cfg.park = PylonPark::Kvm;
+        cfg.park = Some(PylonPark::Kvm);
         let state = PylonVmmState::new(&cfg, 2, 2).unwrap();
         state.set_managed();
         state.on_vcpu_thread_start(0, || None);

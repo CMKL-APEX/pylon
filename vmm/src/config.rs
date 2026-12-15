@@ -256,6 +256,9 @@ pub enum ValidationError {
     /// Max is less than boot
     #[error("Max CPUs ({0}) lower than boot CPUs ({1})")]
     CpusMaxLowerThanBoot(u32 /* max vCPUs */, u32 /* boot vCPUs */),
+    /// Pylon's shared page has a slot for at most `MAX_VCPUS` vCPUs
+    #[error("--pylon supports at most {1} vCPUs, not {0}")]
+    PylonTooManyVcpus(u32, usize),
     /// Too many CPUs.
     #[error("Too many CPUs: specified {0} but {MAX_SUPPORTED_CPUS} is the limit")]
     TooManyCpus(u32 /* specified CPUs */),
@@ -4014,6 +4017,14 @@ impl VmConfig {
             Self::validate_identifier(&mut id_list, &ivshmem_config.pci_common.id)?;
         }
 
+        let vcpus = self.cpus.max_vcpus.max(self.cpus.boot_vcpus);
+        if self.pylon.is_some() && vcpus as usize > pylon_abi::MAX_VCPUS {
+            return Err(ValidationError::PylonTooManyVcpus(
+                vcpus,
+                pylon_abi::MAX_VCPUS,
+            ));
+        }
+
         Ok(id_list)
     }
 
@@ -4218,6 +4229,12 @@ impl VmConfig {
         #[cfg(feature = "guest_debug")]
         let gdb = vm_params.gdb;
 
+        let pylon = vm_params
+            .pylon
+            .map(pylon::PylonConfig::parse)
+            .transpose()
+            .map_err(Error::ParsePylon)?;
+
         let mut landlock_rules: Option<Box<[LandlockConfig]>> = None;
         if let Some(ll_rules) = vm_params.landlock_rules {
             landlock_rules = Some(
@@ -4273,14 +4290,9 @@ impl VmConfig {
             landlock_rules,
             #[cfg(feature = "ivshmem")]
             ivshmem,
+            pylon,
         };
         config.validate().map_err(Error::Validation)?;
-        pylon::parse_and_configure(
-            vm_params.pylon,
-            config.cpus.boot_vcpus,
-            config.cpus.max_vcpus,
-        )
-        .map_err(Error::ParsePylon)?;
         Ok(config)
     }
 
@@ -7291,6 +7303,7 @@ id=\"{id}\",pci_segment={pci_segment},queue_sizes={queue_sizes}"
             ]),
             landlock_enable: false,
             landlock_rules: None,
+            pylon: None,
             #[cfg(feature = "ivshmem")]
             ivshmem: None,
         };
@@ -7476,6 +7489,7 @@ id=\"{id}\",pci_segment={pci_segment},queue_sizes={queue_sizes}"
             net: None,
             landlock_enable: false,
             landlock_rules: None,
+            pylon: None,
             #[cfg(feature = "ivshmem")]
             ivshmem: None,
         };
@@ -7741,6 +7755,7 @@ id=\"{id}\",pci_segment={pci_segment},queue_sizes={queue_sizes}"
             tpm: None,
             landlock_enable: false,
             landlock_rules: None,
+            pylon: None,
             #[cfg(feature = "ivshmem")]
             ivshmem: None,
         };
@@ -7901,6 +7916,15 @@ id=\"{id}\",pci_segment={pci_segment},queue_sizes={queue_sizes}"
         assert_eq!(
             invalid_config.validate(),
             Err(ValidationError::CpusMaxLowerThanBoot(16, 32))
+        );
+
+        let mut pylon_config = valid_config.clone();
+        pylon_config.pylon = Some(pylon::PylonConfig::default());
+        pylon_config.validate().unwrap();
+        pylon_config.cpus.max_vcpus = 65;
+        assert_eq!(
+            pylon_config.validate(),
+            Err(ValidationError::PylonTooManyVcpus(65, 64))
         );
 
         #[cfg(target_arch = "x86_64")]

@@ -210,6 +210,7 @@ impl RequestHandler for StubApiRequestHandler {
                 landlock_rules: None,
                 #[cfg(feature = "ivshmem")]
                 ivshmem: None,
+                pylon: None,
             }),
             state: VmState::Running,
             memory_actual_size: 0,

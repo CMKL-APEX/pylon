@@ -1502,6 +1502,7 @@ mod tests {
             landlock_rules: None,
             #[cfg(feature = "ivshmem")]
             ivshmem: None,
+            pylon: None,
         };
 
         assert_eq!(expected_vm_config, result_vm_config);
