@@ -23,7 +23,7 @@ key is now an error.
 | `max_cores` | integer | number of slots | Most cores `pylond` gives the VM. `pylond` rejects the registration if `max_cores` is 0, `min_cores` is above it, or it's above the number of slots. |
 | `priority_weight` | integer | `100` | Multiplies the VM's urgency. Only ratios between VMs matter. `pylond` stores 0 as 1. |
 | `vm_id` | integer | `1` | The VM's id in the page's header and in `pylond`. Must be unique among VMs registered with one `pylond`. |
-| `park` | `kvm` or `vmm` | `kvm` on x86_64 and aarch64 when `/dev/kvm` exists, else `vmm` | Where a vCPU without a core waits. `kvm` halts it inside `KVM_RUN`, so an interrupt wakes it; the VMM also turns KVM's halt polling off for the VM and tells `pylond` to wake vCPUs with a signal. It needs `pylond` with `scx_pylon`. `vmm` blocks the vCPU thread in the VMM until `pylond` assigns a core; use it with a guest that runs `pv-pylon` on a host without `scx_pylon`. See [VMM integration](../developer-guide/vmm-integration.md#parking-inside-kvm) and [spec 08](https://github.com/CMKL-APEX/pylon/blob/main/spec/08-park-in-kvm.md). |
+| `park` | `kvm` or `vmm` | `kvm` for a VM on KVM on x86_64 and aarch64, else `vmm` | Where a vCPU without a core waits. `kvm` halts it inside `KVM_RUN`, so an interrupt wakes it; the VMM also turns KVM's halt polling off for the VM and tells `pylond` to wake vCPUs with a signal. It needs `pylond` with `scx_pylon`. `vmm` blocks the vCPU thread in the VMM until `pylond` assigns a core; use it with a guest that runs `pv-pylon` on a host without `scx_pylon`. See [VMM integration](../developer-guide/vmm-integration.md#parking-inside-kvm) and [spec 08](https://github.com/CMKL-APEX/pylon/blob/main/spec/08-park-in-kvm.md). |
 
 The number of vCPU slots is `max(--cpus boot, --cpus max)`, at most 64.
 More vCPUs than that is an error.
@@ -36,12 +36,25 @@ More vCPUs than that is an error.
 | `Error parsing --pylon: invalid GPA <value>` | `gpa` isn't a number, or isn't 4 KiB-aligned. |
 | `Error parsing --pylon options` | An unknown key, a value that isn't a number, or a `park` other than `kvm` or `vmm`. |
 | `--pylon park=kvm needs KVM; use park=vmm` | `park=kvm` on MSHV. |
-| `Invalid Pylon vCPU count <n> (must be between 1 and 64)` | Too many vCPUs. |
+| `--pylon supports at most 64 vCPUs, not <n>` | Too many vCPUs. |
 | `--pylon is not supported on MSHV on aarch64` | The MSHV backend on aarch64 can't read the guest's counter and timer. |
 | `Failed to create Pylon shared memory file` (and others about the file) | The `memfd` can't be created, resized, sealed or mapped. |
 
 Registration failures aren't errors: the VM boots and the VMM logs a
 warning ([Troubleshooting](../operator-guide/troubleshooting.md)).
+
+## Over the API
+
+`--pylon` is part of the VM's configuration: `vm.info` shows it as a
+`pylon` object. A VMM started without `--pylon` creates a Pylon VM from
+a `vm.create` body with a `pylon` object. The object has the keys
+above, with `gpa` as a number. A missing key takes
+the default above; a missing `park` is chosen for the VM's hypervisor
+when the VM is created.
+
+```json
+"pylon": {"socket": "/run/pylon/pylond.sock", "vm_id": 17, "initial_active_vcpus": 2, "max_cores": 6}
+```
 
 ## Example
 

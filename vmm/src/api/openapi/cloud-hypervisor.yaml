@@ -915,6 +915,8 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/LandlockConfig"
+        pylon:
+          $ref: "#/components/schemas/PylonConfig"
       description: Virtual machine configuration
 
     CpuAffinity:
@@ -2161,3 +2163,41 @@ components:
           type: string
         access:
           type: string
+
+    PylonConfig:
+      type: object
+      description: Pylon's core arbitration, as `--pylon` sets it. Missing fields take `--pylon`'s defaults.
+      properties:
+        socket:
+          type: string
+          description: Path of `pylond`'s Unix socket. Without it, the VM runs unmanaged.
+        gpa:
+          type: integer
+          format: int64
+          description: Guest physical address of the shared page.
+          default: 4276027392
+        initial_active_vcpus:
+          type: integer
+          format: int32
+          description: vCPUs that run at boot. Defaults to the boot vCPUs.
+        min_cores:
+          type: integer
+          format: int32
+          default: 1
+        max_cores:
+          type: integer
+          format: int32
+          description: Defaults to the maximum vCPUs.
+        priority_weight:
+          type: integer
+          format: int32
+          default: 100
+        vm_id:
+          type: integer
+          format: int64
+          description: The VM's identifier with `pylond`, unique on the host.
+          default: 1
+        park:
+          type: string
+          enum: [kvm, vmm]
+          description: Where a vCPU without a core waits. Defaults to `kvm` on KVM hosts.

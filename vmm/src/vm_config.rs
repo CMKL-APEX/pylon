@@ -29,6 +29,7 @@ pub use virtio_devices::vsock::SocketType;
 
 use crate::Landlock;
 use crate::landlock::LandlockError;
+use crate::pylon::PylonConfig;
 
 pub type LandlockResult<T> = result::Result<T, LandlockError>;
 
@@ -1332,6 +1333,11 @@ pub struct VmConfig {
     pub landlock_rules: Option<Box<[LandlockConfig]>>,
     #[cfg(feature = "ivshmem")]
     pub ivshmem: Option<IvshmemConfig>,
+    /// Pylon's core arbitration (`--pylon`). Part of the VM's configuration, so that a
+    /// snapshot describes it and a VMM started without `--pylon` restores it
+    /// (`spec/12-snapshot-restore.md` §3.1).
+    #[serde(default)]
+    pub pylon: Option<PylonConfig>,
 }
 
 impl VmConfig {
