@@ -1805,7 +1805,10 @@ mod tests {
             PylonPark::for_hypervisor(HypervisorType::Kvm),
             PylonPark::Kvm
         );
-        #[cfg(not(all(feature = "kvm", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+        #[cfg(all(
+            feature = "kvm",
+            not(any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         assert_eq!(
             PylonPark::for_hypervisor(HypervisorType::Kvm),
             PylonPark::Vmm
