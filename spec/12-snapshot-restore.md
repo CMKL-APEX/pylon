@@ -1,9 +1,9 @@
 # Specification 12: Snapshot and Restore of Pylon VMs
 
-> **Status:** `DRAFT`. The first part of #61: snapshot and restore of a VM
-> with `--pylon` on the same host, which glidex's agent sandboxes need to
-> fork Pylon VMs (glidex spec 33, D16; glidex#831). Live migration of a
-> Pylon VM stays refused (§2).
+> **Status:** `DONE` (S1–S4; results in §9). The first part of #61:
+> snapshot and restore of a VM with `--pylon` on the same host, which
+> glidex's agent sandboxes need to fork Pylon VMs (glidex spec 33, D16;
+> glidex#831). Live migration of a Pylon VM stays refused (§2).
 
 ## 1. Motivation
 
@@ -87,6 +87,11 @@ object with `PylonConfig`'s fields (`socket`, `gpa`,
 
 - The command line's `--pylon` fills it, as it fills the other options.
   Parsing no longer creates the global `PylonVmmState`.
+- A missing `park` is chosen when the VM is created, from the
+  hypervisor in use (`PylonPark::for_hypervisor`). The old default
+  looked for `/dev/kvm` when the option was read; reading a `pylon`
+  object on the HTTP thread then made a system call that the thread's
+  seccomp filter kills the VMM for.
 - The VMM creates the `PylonVmmState` from `VmConfig.pylon` when it
   creates the VM, for a boot and for a restore alike, before the memory
   manager maps the shared page. A VM without `pylon` has none, as today.
@@ -144,14 +149,15 @@ the VMM is already `RUNNABLE` in KVM.
 The restoring VMM creates the `PylonVmmState` from the restored
 `VmConfig.pylon` (§3.1), with fresh `EventFd`s and a fresh `memfd`, and
 then:
-1. **The guest's page** is written back from the device's state, with
-   three changes:
-   - the header's `vm_id` is the restored configuration's;
-   - every vCPU slot is reset as for a new registration
-     (`reset_for_registration`): no core, no revocation, and
-     `park_on_boot` beyond `initial_active_vcpus`;
-   - every vCPU's `state` is `RUNNING`, except a `PARKING` request,
-     which stays and is served once the VM is managed.
+1. **What the guest wrote** is written back from the device's state
+   into the fresh page (`restore_guest_page`): the telemetry, the
+   heartbeat among it, and each vCPU's `in_critical_section`. Every
+   other field stays as a new VM's: the header carries the restored
+   configuration's `vm_id`, and no vCPU has a core or a revocation.
+   Each vCPU's thread then tags it `park_on_boot` beyond
+   `initial_active_vcpus` and publishes `RUNNING` when it starts, as at
+   boot. A `PARKING` request pending at the snapshot is dropped: the
+   thread's start would overwrite it anyway, and the guest asks again.
 2. **The vCPUs start unmanaged and running**, as at boot (spec 10 §3.2):
    none is parked until the VM registers.
 3. **The VM registers** with `pylond` through the session thread, as at
@@ -170,8 +176,8 @@ code changes the id (glidex spec 33, D18).
 
 Nothing saved depends on the host: the guest TSC offset is measured
 again when each vCPU thread starts (`on_vcpu_thread_start`), and the
-header's `tsc_khz` is written at registration. A restore on another
-host with the same TSC rate needs nothing more. One with another rate
+header's `tsc_khz` is never written (it stays unknown, as at boot). A
+restore on another host with the same TSC rate needs nothing more. One with another rate
 is spec 07's counter scaling, out of scope here (§2).
 
 ### 3.6 Live migration stays refused
@@ -226,15 +232,22 @@ for Cloud Hypervisor.
     resume, the three parked vCPUs were waiting on their wake `EventFd`
     again.
 - **V2** That a vCPU saved as `RUNNABLE` resumes at the same instruction
-  after a restore, on x86_64 and aarch64.
+  after a restore, on x86_64 and aarch64. *x86_64 answered (§9);
+  aarch64 untested.*
 - **V3** That a restored guest's `pylon-kick` driver keeps working:
-  vectors, kicks and cooperative parks with `pv-pylon`.
+  vectors, kicks and cooperative parks with `pv-pylon`. *Open: the
+  test guests didn't load `pv-pylon`. A unit test restores the
+  configuration space and MSI-X state.*
 - **V4** That a fork registers next to its running parent, `pylond`
   parks its extra vCPUs, and the parent's handoffs don't change.
+  *Answered (§9), except the parent's handoff figures, which weren't
+  compared.*
 - **V5** The cost of a checkpoint of a Pylon VM against a Cloud
   Hypervisor VM's (glidex spec 33 §0.1: 0.43 s for 2 GiB), and that a
   fork's parked vCPUs cost no CPU while it waits (glidex's O6).
+  *Answered (§9).*
 - **V6** That `vm.send-migration` is refused before anything is sent.
+  *Answered (§9).*
 
 ## 7. Implementation Steps
 
@@ -250,8 +263,9 @@ One PR each:
 4. **S4, docs.** The book's *Status* and lifecycle notes, and the
    measurements of V5.
 
-S1 is useful alone: today, pausing a `park=vmm` VM with parked vCPUs
-stops it.
+All four are done: S1 #159, S2 #160, S3 #161, S4 this spec's §9 and
+the book. The end-to-end test of S3 was run by hand on the host (§9);
+it needs a host with KVM and a guest image, which CI doesn't have.
 
 ## 8. Alternatives Considered
 
@@ -267,3 +281,35 @@ stops it.
   its parent's cores, which the parent still holds, and `pylond` has no
   way to take a VM over with cores already assigned. Starting as a new
   VM reuses the boot and restart paths (spec 10).
+
+## 9. Result (2026-12-15)
+
+**Setup:** the bare-metal AMD EPYC 7282 host of V1, `pylond` on 3
+managed CPUs (`scx_pylon` attached for `park=kvm`, `--no-scx` for
+`park=vmm`). One 4-vCPU, 2 GiB Ubuntu guest with
+`initial_active_vcpus=1`, so 3 vCPUs parked, running `count` on 4
+threads. glidex's flow: pause, `vm.snapshot`, resume; then three forks,
+each with its own disk copy and `pylon.vm_id` rewritten in
+`config.json`, the memory file linked, restored by a VMM started with
+only `--api-socket` (`vm.restore`, then `vm.resume`), next to the
+parent.
+
+| | `park=kvm` | `park=vmm` |
+|---|---|---|
+| Parent's pause, snapshot and resume (2.1 GiB memory file) | 1.43 s | 1.42 s |
+| Each fork's restore and resume | 0.54–0.72 s | 0.52–0.53 s |
+| Registered with `pylond` | the parent (10) and forks 21, 22, 23; none refused | same |
+| Boot parks per fork | 3 | 3 |
+| Guests over the next minute | all four progressing, no stall (V2) | the guests stall, as `park=vmm` guests do without `pv-pylon` (spec 08 §1) |
+| `vm.send-migration` | refused before sending (V6) | same |
+
+- **V2:** the parent's three vCPUs were parked inside KVM at the
+  snapshot. The forks ran their four threads at once and logged no soft
+  lockup or RCU stall.
+- **V5, cost:** the checkpoint stalls the parent for about 1.4 s for a
+  2 GiB guest that has touched all of its memory, against glidex's
+  0.43 s for one that had touched 590 MiB; the time goes into writing
+  the memory file. With idle guests and their extra vCPUs parked, each
+  fork's VMM used 0.050–0.054 CPU over 30 s, and the parent's 0.056.
+  Parked forks cost what an idle VM does.
+

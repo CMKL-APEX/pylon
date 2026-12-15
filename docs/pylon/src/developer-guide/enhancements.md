@@ -55,8 +55,8 @@ holds the MSI-X table.
 **Implemented (S4)** in `vmm/src/pylon_kick.rs`, as `1af4:10f0` (Q1).
 While the guest hasn't enabled a vector, or has masked it, a kick waits
 in its `eventfd` and is delivered once the vector is enabled. A VM with
-`--pylon` now refuses to snapshot or migrate. The guest driver is
-`pv-pylon` (S5).
+`--pylon` refused to snapshot or migrate until spec 12 added snapshot
+and restore. The guest driver is `pv-pylon` (S5).
 
 Alternatives the spec rejected: a raw vector chosen by the guest (Linux
 has no supported way for a module to own one), `KVM_SIGNAL_MSI` from
@@ -213,7 +213,8 @@ Still open:
 
 - **Most parks end by the 4 ms bound**, not by a wake
   ([#52](https://github.com/CMKL-APEX/pylon/issues/52)).
-- **Snapshot and migration** stay refused.
+- **Live migration** stays refused. Snapshot and restore on one host
+  work (spec 12).
 
 ## Open questions
 
@@ -254,7 +255,7 @@ These are from spec 06 §10:
 |---|---|
 | Move the shared page into the `pylon-kick` BAR | Removes the fixed address (spec 06 §9, [#59](https://github.com/CMKL-APEX/pylon/issues/59)). |
 | Receive doorbell | A host-side producer for `host_rx_doorbell`, so packets wake a zero-core VM (K1, [#57](https://github.com/CMKL-APEX/pylon/issues/57)). |
-| Lifecycle | Snapshot, restore and migration with `--pylon`. They are refused today, through the `pylon-kick` device (spec 06 §7); supporting them is [#61](https://github.com/CMKL-APEX/pylon/issues/61). Snapshot and restore on one host come first, for glidex's agent sandboxes ([spec 12](https://github.com/CMKL-APEX/pylon/blob/main/spec/12-snapshot-restore.md), draft). |
+| Lifecycle | Live migration with `--pylon`, refused today ([#61](https://github.com/CMKL-APEX/pylon/issues/61)). Snapshot and restore on one host work ([spec 12](https://github.com/CMKL-APEX/pylon/blob/main/spec/12-snapshot-restore.md)). |
 | aarch64 | Done for the host side (spec 07, A-T0 to A-T7): a counter abstraction, `WFET`, the guest timer, the shared page's address in the aarch64 layout, an arm64 `scx_pylon` and CI. Open: a booted aarch64 guest run end to end (A-T8, in progress, [#62](https://github.com/CMKL-APEX/pylon/issues/62)) and the kick device on the GICv3 ITS (A-T9, not started, [#63](https://github.com/CMKL-APEX/pylon/issues/63)). |
 | `scx_pylon` lookup | A thread-ID-to-CPU map, so `select_cpu` doesn't scan all 256 entries. |
 

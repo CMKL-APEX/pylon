@@ -111,6 +111,7 @@ Measured context: `pylon-bench` (2026-10-29, AMD EPYC 9124, no `WAITPKG`) shows 
   - [x] Wire GPA `0xFEDF_0000` shared memory mapping hook into `vmm/src/memory_manager.rs`.
   - [x] Wire vCPU `host_tid` registration and fast-park exit handler hook into `vmm/src/cpu.rs`.
   - [x] Run `cargo test -p vmm --features kvm`.
+  - [x] Snapshot and restore on one host (spec 12): the Pylon configuration in `VmConfig`, pausing with parked vCPUs, and `pylon-kick`'s saved state. Live migration stays refused (#61).
 - **Notes / Logs:**
   - Implemented `PylonConfig` and `PylonVmmState` in `vmm/src/pylon.rs`, including 8,192B `/dev/shm/<vm-id>-pylon` creation/mmap, `PylonHeader` initialization, `GuestRegionMmap` GPA mapping (`0xFEDF_0000`, `MAP_SHARED`, `MemoryVisibility::Shared`), optional `pylond` Unix socket `SCM_RIGHTS` registration, `gettid()` export to `PylonVcpuSlot::host_tid`, initial vCPU parking (`vcpu_id >= initial_active_vcpus`), and `revoke_requested` fast-park/wake lifecycle.
   - Verified with `cargo test -p vmm --features kvm --lib pylon` (6/6 passed), `cargo test -p vmm --features kvm --lib config` (38/38 passed), `cargo test -p cloud-hypervisor --features kvm --bin cloud-hypervisor` (44/44 passed), and `cargo clippy -p vmm -p cloud-hypervisor --features kvm --tests` (0 warnings).

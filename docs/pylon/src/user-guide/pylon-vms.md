@@ -107,11 +107,39 @@ it at start.
 VMM exiting, it removes the VM's registration and frees the managed
 CPUs the VM held. The VM's `vm_id` is then free for its next start.
 
+## Snapshots and forks
+
+A VM with `--pylon` can be paused, snapshotted and restored on the same
+host ([spec 12](https://github.com/CMKL-APEX/pylon/blob/main/spec/12-snapshot-restore.md)):
+
+- **The snapshot keeps the Pylon configuration** as a `pylon` object in
+  its `config.json`, and the guest's part of the shared page in the
+  `pylon-kick` device's state. A VMM started without `--pylon` restores
+  it as a Pylon VM.
+- **A restored VM registers with `pylond` as a new VM**, with no cores,
+  under the `vm_id` in `config.json`. Its vCPUs run until it registers;
+  then `pylond` parks those beyond `initial_active_vcpus`, as after a
+  boot.
+- **To run a copy next to the original, give it its own `vm_id`** in
+  `config.json`. `pylond` refuses a second VM with an id that's already
+  registered, and the copy then runs unmanaged.
+- **Pausing works with parked vCPUs.** A vCPU parked in the VMM or inside
+  KVM stays parked across the pause, and a vCPU parked inside KVM is
+  saved runnable, so a restored copy doesn't wait for an interrupt.
+
+On a bare-metal AMD EPYC host, pausing, snapshotting and resuming a
+2 GiB VM with three vCPUs parked took 1.4 s, and each restore 0.5–0.7 s.
+Restored copies whose guests were idle, with their extra vCPUs parked,
+used about 0.05 CPU each, as much as the original.
+
 ## Things to avoid
 
-- **Snapshot, restore and live migration.** Pylon state isn't saved or
-  moved, so the VMM refuses to snapshot or migrate a VM with `--pylon`:
-  its `pylon-kick` device fails the snapshot.
+- **Live migration.** The VMM refuses to send or receive a VM with
+  `--pylon` ("VMs with --pylon can't be migrated yet"): the destination
+  needs its own `pylond`, and its counters may run at another rate
+  ([#61](https://github.com/CMKL-APEX/pylon/issues/61)).
+- **Restoring on another host.** It isn't refused, but it is untested,
+  and `pylond` assumes the guest counter runs at the host's rate.
 - **vCPU hotplug** (`ch-remote resize` with `--cpus`). The VMM refuses
   it for a VM with `--pylon`: `pylond` learns a VM's vCPUs once, at
   registration. Boot the VM with all its vCPUs (`--cpus boot=N`) and let

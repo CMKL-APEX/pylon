@@ -162,22 +162,31 @@ stopping, and stops the park bound timers.
 ## Parking
 
 ```rust
-pub fn park_vcpu(&self, vcpu_id: u32) {
-    while !self.shutting_down.load(Ordering::Acquire) {
-        match wake_evt.read() {           // blocking read
+pub fn park_vcpu(&self, vcpu_id: u32, interrupted: impl Fn() -> bool) -> bool {
+    while !self.shutting_down.load(Ordering::Acquire) && !self.unmanaged.load(Ordering::SeqCst) {
+        if interrupted() {
+            return false;                 // the run loop has a signal to act on
+        }
+        match read_eventfd_once(wake_evt) { // blocking read(2)
             Ok(_) => break,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
+    true
 }
 ```
 
 A parked thread holds no VMM locks, so pausing, snapshotting or
-shutting down the VM doesn't deadlock on it. But the VMM's pause
-protocol (`SIGRTMIN`, `vcpu_paused`) doesn't know about it either.
-Pausing a VM with parked vCPUs hasn't been tested.
-<!-- TODO(verify): pause/resume with parked vCPUs. -->
+shutting down the VM doesn't deadlock on it. The wake `eventfd` is read
+once with `read(2)`: `EventFd::read` retries a read that a signal
+interrupts, so the thread wouldn't see the pause signal, and the pause
+would fail after a second. When the run loop has a pause, a kill or an
+unacknowledged NMI to act on, `park_vcpu` returns with the vCPU still
+`PARKED`. The loop acts on it as usual, then calls
+`continue_park_in_vmm` before its next `KVM_RUN`, so the vCPU runs only
+once `pylond` wakes it
+([spec 12 §3.2](https://github.com/CMKL-APEX/pylon/blob/main/spec/12-snapshot-restore.md)).
 
 ## Parking inside KVM
 
