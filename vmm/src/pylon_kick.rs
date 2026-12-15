@@ -15,17 +15,20 @@
 //!
 //! BAR0 holds the read-only identification registers and the park doorbell. BAR1 holds the
 //! MSI-X table and pending bit array.
+//!
+//! A snapshot saves the device's PCI and MSI-X state and the guest's shared page; a restore
+//! writes back what the guest wrote there (`spec/12-snapshot-restore.md` §3.3, §3.4).
 
 use std::any::Any;
 use std::sync::{Arc, Barrier, Mutex};
 use std::{io, result};
 
-use anyhow::anyhow;
 use log::{debug, error};
 use pci::{
-    BarReprogrammingParams, MSIX_TABLE_ENTRY_SIZE, MaybeMutInterruptSourceGroup, MsixCap,
-    MsixConfig, PciBarConfiguration, PciBarPrefetchable, PciBarRegionType, PciBdf, PciClassCode,
-    PciConfiguration, PciDevice, PciDeviceError, PciHeaderType, PciSubclass,
+    BarReprogrammingParams, MSIX_CONFIG_ID, MSIX_TABLE_ENTRY_SIZE, MaybeMutInterruptSourceGroup,
+    MsixCap, MsixConfig, PCI_CONFIGURATION_ID, PciBarConfiguration, PciBarPrefetchable,
+    PciBarRegionType, PciBdf, PciClassCode, PciConfiguration, PciDevice, PciDeviceError,
+    PciHeaderType, PciSubclass,
 };
 use pylon_abi::{
     MAX_VCPUS, PYLON_ABI_VERSION, PYLON_KICK_BAR0_SIZE, PYLON_KICK_DEVICE_ID,
@@ -33,6 +36,7 @@ use pylon_abi::{
     PYLON_KICK_REG_PARK_DOORBELL, PYLON_KICK_REG_SHM_GPA_HI, PYLON_KICK_REG_SHM_GPA_LO,
     PYLON_KICK_VENDOR_ID, PYLON_MAGIC,
 };
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use vm_allocator::{AddressAllocator, SystemAllocator};
 use vm_device::interrupt::{
@@ -41,9 +45,11 @@ use vm_device::interrupt::{
 };
 use vm_device::{BusDevice, Resource};
 use vm_memory::{Address, GuestAddress};
-use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
+use vm_migration::{
+    Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable, state_from_id,
+};
 
-use crate::pylon::PylonVmmState;
+use crate::pylon::{self, PylonVmmState};
 
 /// BAR index of the identification registers and the park doorbell.
 const REGISTERS_BAR: usize = 0;
@@ -64,6 +70,22 @@ pub enum Error {
 
     #[error("Failed to install the kick EventFd of vCPU {0} as its MSI-X notifier")]
     SetNotifier(u32, #[source] io::Error),
+
+    #[error("Failed to read the saved pylon-kick state")]
+    RestoreState(#[source] MigratableError),
+
+    #[error("Failed to restore the pylon-kick MSI-X state: {0}")]
+    RestoreMsix(String),
+
+    #[error("Failed to restore the Pylon shared page")]
+    RestorePage(#[source] pylon::Error),
+}
+
+/// What a snapshot of the device holds besides its PCI and MSI-X state.
+#[derive(Serialize, Deserialize)]
+pub struct PylonKickState {
+    /// The guest's shared page, `PylonVmmState::guest_page_bytes`.
+    guest_page: Vec<u8>,
 }
 
 #[derive(Copy, Clone)]
@@ -87,17 +109,21 @@ pub struct PylonKickDevice {
     msix_config: Arc<Mutex<MsixConfig>>,
     interrupt_group: MaybeMutInterruptSourceGroup,
     bar_regions: Vec<PciBarConfiguration>,
+    /// The VM's Pylon state, whose guest page a snapshot saves.
+    pylon: Arc<PylonVmmState>,
 }
 
 impl PylonKickDevice {
     /// Creates the device for `state`'s VM. Its MSI-X vector *i* is raised by writing vCPU
-    /// *i*'s kick `EventFd`.
+    /// *i*'s kick `EventFd`. With `snapshot`, the device's own snapshot, it restores the saved
+    /// PCI and MSI-X state and writes back the guest's part of the shared page.
     pub fn create(
         id: String,
         bdf: PciBdf,
-        state: &PylonVmmState,
+        state: &Arc<PylonVmmState>,
         interrupt_manager: &dyn InterruptManager<GroupConfig = MsiIrqGroupConfig>,
         vm: &dyn hypervisor::Vm,
+        snapshot: Option<&Snapshot>,
     ) -> result::Result<Self, Error> {
         let num_vcpus = state.max_vcpus();
         let group = interrupt_manager
@@ -119,25 +145,36 @@ impl PylonKickDevice {
                     .map_err(|e| Error::SetNotifier(vcpu_id, e))?;
             }
         }
-        Ok(Self::new(
+        Self::new(
             id,
             bdf,
-            num_vcpus,
+            Arc::clone(state),
             state.config().gpa,
             MaybeMutInterruptSourceGroup::Mutable(group),
-        ))
+            snapshot,
+        )
     }
 
     fn new(
         id: String,
         bdf: PciBdf,
-        num_vcpus: u32,
+        pylon: Arc<PylonVmmState>,
         shm_gpa: u64,
         interrupt_group: MaybeMutInterruptSourceGroup,
-    ) -> Self {
+        snapshot: Option<&Snapshot>,
+    ) -> result::Result<Self, Error> {
+        let num_vcpus = pylon.max_vcpus();
+        let msix_state = state_from_id(snapshot, MSIX_CONFIG_ID).map_err(Error::RestoreState)?;
+        let pci_state =
+            state_from_id(snapshot, PCI_CONFIGURATION_ID).map_err(Error::RestoreState)?;
         let msix_config = Arc::new(Mutex::new(
-            MsixConfig::new(num_vcpus as u16, interrupt_group.clone(), bdf.into(), None)
-                .expect("MsixConfig::new only fails when restoring a saved state"),
+            MsixConfig::new(
+                num_vcpus as u16,
+                interrupt_group.clone(),
+                bdf.into(),
+                msix_state,
+            )
+            .map_err(|e| Error::RestoreMsix(e.to_string()))?,
         ));
         let configuration = PciConfiguration::new(
             PYLON_KICK_VENDOR_ID,
@@ -150,10 +187,17 @@ impl PylonKickDevice {
             PYLON_KICK_VENDOR_ID,
             PYLON_KICK_DEVICE_ID,
             Some(Arc::clone(&msix_config)),
-            None,
+            pci_state,
         );
 
-        PylonKickDevice {
+        if let Some(snapshot) = snapshot {
+            let state: PylonKickState = snapshot.to_state().map_err(Error::RestoreState)?;
+            pylon
+                .restore_guest_page(&state.guest_page)
+                .map_err(Error::RestorePage)?;
+        }
+
+        Ok(PylonKickDevice {
             id,
             bdf,
             num_vcpus,
@@ -162,7 +206,8 @@ impl PylonKickDevice {
             msix_config,
             interrupt_group,
             bar_regions: Vec::new(),
-        }
+            pylon,
+        })
     }
 
     /// Returns the BAR index whose current base address is `base`.
@@ -271,15 +316,33 @@ impl PciDevice for PylonKickDevice {
         _allocator: &mut SystemAllocator,
         mmio32_allocator: &mut AddressAllocator,
         _mmio64_allocator: &mut AddressAllocator,
-        _resources: Option<Vec<Resource>>,
+        resources: Option<Vec<Resource>>,
     ) -> result::Result<Vec<PciBarConfiguration>, PciDeviceError> {
+        // A restored device keeps the addresses the guest saw, and its configuration space
+        // already has the BARs and the MSI-X capability.
+        let restoring = resources.is_some();
+        let saved_base = |idx: usize| -> result::Result<Option<GuestAddress>, PciDeviceError> {
+            let Some(resources) = &resources else {
+                return Ok(None);
+            };
+            resources
+                .iter()
+                .find_map(|resource| match resource {
+                    Resource::PciBar { index, base, .. } if *index == idx => {
+                        Some(GuestAddress(*base))
+                    }
+                    _ => None,
+                })
+                .map(Some)
+                .ok_or(PciDeviceError::MissingResource)
+        };
         let mut bars = Vec::new();
         for (idx, size) in [
             (REGISTERS_BAR, PYLON_KICK_BAR0_SIZE),
             (MSIX_BAR, MSIX_BAR_SIZE),
         ] {
             let addr = mmio32_allocator
-                .allocate(None, size, Some(size))
+                .allocate(saved_base(idx)?, size, Some(size))
                 .ok_or(PciDeviceError::IoAllocationFailed(size))?;
             let bar = PciBarConfiguration::default()
                 .set_index(idx)
@@ -287,10 +350,16 @@ impl PciDevice for PylonKickDevice {
                 .set_size(size)
                 .set_region_type(PciBarRegionType::Memory32BitRegion)
                 .set_prefetchable(PciBarPrefetchable::NotPrefetchable);
-            self.configuration
-                .add_pci_bar(&bar)
-                .map_err(|e| PciDeviceError::IoRegistrationFailed(addr.raw_value(), e))?;
+            if !restoring {
+                self.configuration
+                    .add_pci_bar(&bar)
+                    .map_err(|e| PciDeviceError::IoRegistrationFailed(addr.raw_value(), e))?;
+            }
             bars.push(bar);
+        }
+        if restoring {
+            self.bar_regions.clone_from(&bars);
+            return Ok(bars);
         }
 
         let msix_cap = MsixCap::new(
@@ -386,12 +455,17 @@ impl Snapshottable for PylonKickDevice {
         self.id.clone()
     }
 
-    /// Fails: the shared page and the `pylond` registration have no snapshot or migration
-    /// story yet (spec 06 §7), so a VM with `--pylon` refuses to snapshot or migrate.
+    /// Saves the guest's shared page with the PCI and MSI-X state. Not `pylond`'s
+    /// registration or the core assignment: a restored VM registers as a new one
+    /// (`spec/12-snapshot-restore.md` §3.3). Migration is refused before it gets here (§3.6).
     fn snapshot(&mut self) -> result::Result<Snapshot, MigratableError> {
-        Err(MigratableError::Snapshot(anyhow!(
-            "VMs with --pylon can't be snapshotted or migrated"
-        )))
+        let mut snapshot = Snapshot::new_from_state(&PylonKickState {
+            guest_page: self.pylon.guest_page_bytes(),
+        })?;
+        snapshot.add_snapshot(self.configuration.id(), self.configuration.snapshot()?);
+        let mut msix_config = self.msix_config.lock().unwrap();
+        snapshot.add_snapshot(msix_config.id(), msix_config.snapshot()?);
+        Ok(snapshot)
     }
 }
 
@@ -400,12 +474,17 @@ impl Migratable for PylonKickDevice {}
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
+    use pylon_abi::PCPU_UNASSIGNED;
     #[cfg(target_arch = "x86_64")]
     use vm_allocator::GsiApic;
+    use vm_device::PciBarType;
     use vm_device::interrupt::{InterruptSourceConfig, InterruptSourceGroup};
     use vmm_sys_util::eventfd::EventFd;
 
     use super::*;
+    use crate::pylon::PylonConfig;
 
     const NUM_VCPUS: u32 = 4;
     const SHM_GPA: u64 = 0x1_FEDF_0000;
@@ -433,15 +512,32 @@ mod tests {
         }
     }
 
+    /// A VM's Pylon state with `NUM_VCPUS` vCPUs.
+    fn pylon_state(vm_id: u64) -> Arc<PylonVmmState> {
+        let config = PylonConfig::parse(&format!("vm_id={vm_id},park=vmm")).unwrap();
+        PylonVmmState::new(&config, NUM_VCPUS, NUM_VCPUS).unwrap()
+    }
+
     /// Returns a device with its BARs allocated, and the BARs' base addresses.
     fn device() -> (PylonKickDevice, u64, u64) {
+        device_for(pylon_state(1), None, None)
+    }
+
+    /// Like `device`, for `pylon`, restored from `snapshot` with the BARs at `resources`.
+    fn device_for(
+        pylon: Arc<PylonVmmState>,
+        snapshot: Option<&Snapshot>,
+        resources: Option<Vec<Resource>>,
+    ) -> (PylonKickDevice, u64, u64) {
         let mut device = PylonKickDevice::new(
             "kick".to_string(),
             PciBdf::new(0, 0, 5, 0),
-            NUM_VCPUS,
+            pylon,
             SHM_GPA,
             MaybeMutInterruptSourceGroup::Immutable(Arc::new(TestInterruptSourceGroup)),
-        );
+            snapshot,
+        )
+        .unwrap();
         let mut allocator = SystemAllocator::new(
             GuestAddress(0x1000_0000),
             0x1000_0000,
@@ -456,7 +552,7 @@ mod tests {
         let mut mmio32 = AddressAllocator::new(GuestAddress(0xc000_0000), 0x100_0000).unwrap();
         let mut mmio64 = AddressAllocator::new(GuestAddress(0x1_0000_0000), 0x100_0000).unwrap();
         let bars = device
-            .allocate_bars(&mut allocator, &mut mmio32, &mut mmio64, None)
+            .allocate_bars(&mut allocator, &mut mmio32, &mut mmio64, resources)
             .unwrap();
         assert_eq!(bars.len(), 2);
         assert_eq!(bars[0].idx(), REGISTERS_BAR);
@@ -569,7 +665,6 @@ mod tests {
     }
 
     /// Writes the MSI-X message control register through config space.
-    #[cfg(all(target_arch = "x86_64", feature = "kvm"))]
     fn set_msix_control(device: &mut PylonKickDevice, value: u16) {
         let mut cap = (device.read_config_register(13) & 0xfc) as usize;
         while device.read_config_register(cap / 4) & 0xff != 0x11 {
@@ -587,7 +682,6 @@ mod tests {
         use hypervisor::HypervisorVmConfig;
 
         use crate::interrupt::MsiInterruptManager;
-        use crate::pylon::PylonConfig;
 
         let Ok(hv) = hypervisor::new() else {
             eprintln!("Skipping real KVM test because /dev/kvm is not accessible");
@@ -617,6 +711,7 @@ mod tests {
             &state,
             &manager,
             vm.as_ref(),
+            None,
         )
         .unwrap();
         let mut mmio32 = AddressAllocator::new(GuestAddress(0xc000_0000), 0x100_0000).unwrap();
@@ -676,12 +771,92 @@ mod tests {
         assert_eq!(kick.read().unwrap(), 1, "a kick with MSI-X disabled waits");
     }
 
+    /// A snapshot keeps the guest's view of the device: its configuration space, its MSI-X
+    /// state and what it wrote in the shared page. A fork restored from it under another
+    /// `vm_id` gets that back, and starts the VMM's and `pylond`'s fields over
+    /// (`spec/12-snapshot-restore.md` §3.3, §3.4).
     #[test]
-    fn snapshots_are_refused() {
-        let (mut device, _, _) = device();
+    fn a_snapshot_restores_the_guests_view_under_a_new_vm_id() {
+        let parent = pylon_state(1);
+        let (mut device, bar0, bar1) = device_for(Arc::clone(&parent), None, None);
+        set_msix_control(&mut device, 0x8000);
+        let page = parent.shared_page();
+        page.telemetry.guest_heartbeat.store(77, Ordering::Release);
+        page.telemetry.runnable_threads.store(3, Ordering::Release);
+        page.vcpus[2]
+            .in_critical_section
+            .store(1, Ordering::Release);
+        page.vcpus[1].assigned_pcpu.store(5, Ordering::Release);
+        page.vcpus[1].revoke_requested.store(1, Ordering::Release);
+        page.vcpus[1].yield_count.store(9, Ordering::Release);
+
+        // As in a snapshot's state.json.
+        let snapshot = Snapshottable::snapshot(&mut device).unwrap();
+        let snapshot: Snapshot =
+            serde_json::from_str(&serde_json::to_string(&snapshot).unwrap()).unwrap();
+
+        let fork = pylon_state(2);
+        let resources = vec![
+            Resource::PciBar {
+                index: REGISTERS_BAR,
+                base: bar0,
+                size: PYLON_KICK_BAR0_SIZE,
+                type_: PciBarType::Mmio32,
+                prefetchable: false,
+            },
+            Resource::PciBar {
+                index: MSIX_BAR,
+                base: bar1,
+                size: MSIX_BAR_SIZE,
+                type_: PciBarType::Mmio32,
+                prefetchable: false,
+            },
+        ];
+        let (mut restored, rbar0, rbar1) =
+            device_for(Arc::clone(&fork), Some(&snapshot), Some(resources));
+        assert_eq!((rbar0, rbar1), (bar0, bar1));
+        for reg in 0..64 {
+            assert_eq!(
+                restored.read_config_register(reg),
+                device.read_config_register(reg),
+                "config register {reg}"
+            );
+        }
+        assert_eq!(
+            read_u32(&mut restored, rbar0, PYLON_KICK_REG_MAGIC),
+            PYLON_MAGIC as u32
+        );
+
+        let page = fork.shared_page();
+        assert_eq!(page.header.vm_id.load(Ordering::Acquire), 2);
+        assert_eq!(page.telemetry.guest_heartbeat.load(Ordering::Acquire), 77);
+        assert_eq!(page.telemetry.runnable_threads.load(Ordering::Acquire), 3);
+        assert_eq!(page.vcpus[2].in_critical_section.load(Ordering::Acquire), 1);
+        assert_eq!(
+            page.vcpus[1].assigned_pcpu.load(Ordering::Acquire),
+            PCPU_UNASSIGNED
+        );
+        assert_eq!(page.vcpus[1].revoke_requested.load(Ordering::Acquire), 0);
+        assert_eq!(page.vcpus[1].yield_count.load(Ordering::Acquire), 0);
+    }
+
+    /// A saved page of the wrong size isn't written back.
+    #[test]
+    fn a_saved_page_of_the_wrong_size_is_refused() {
+        let snapshot = Snapshot::new_from_state(&PylonKickState {
+            guest_page: vec![0; 100],
+        })
+        .unwrap();
         assert!(matches!(
-            Snapshottable::snapshot(&mut device),
-            Err(MigratableError::Snapshot(_))
+            PylonKickDevice::new(
+                "kick".to_string(),
+                PciBdf::new(0, 0, 5, 0),
+                pylon_state(1),
+                SHM_GPA,
+                MaybeMutInterruptSourceGroup::Immutable(Arc::new(TestInterruptSourceGroup)),
+                Some(&snapshot),
+            ),
+            Err(Error::RestorePage(pylon::Error::SavedPageSize(100)))
         ));
     }
 }

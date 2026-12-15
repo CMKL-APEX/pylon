@@ -102,6 +102,9 @@ mod pagemap;
 mod pci_segment;
 mod prefault;
 pub mod pylon;
+
+/// Why a VM with `--pylon` can't be migrated (`spec/12-snapshot-restore.md` §3.6).
+const PYLON_MIGRATION_REFUSED: &str = "VMs with --pylon can't be migrated yet (pylon#61)";
 pub mod pylon_kick;
 mod pylon_session;
 pub mod seccomp_filters;
@@ -1298,6 +1301,12 @@ impl Vmm {
 
         {
             let mut vm_config = vm_migration_config.vm_config.lock().unwrap();
+
+            if vm_config.pylon.is_some() {
+                return Err(MigratableError::MigrateReceive(anyhow!(
+                    PYLON_MIGRATION_REFUSED
+                )));
+            }
 
             // Device paths are invalid on the target host.
             if let Some(devices) = vm_config.devices.as_mut() {
@@ -3406,6 +3415,18 @@ impl RequestHandler for Vmm {
             VmOwnership::None => {
                 return Err(MigratableError::MigrateSend(anyhow!("VM is not running")));
             }
+        }
+
+        // Before anything is sent: the device snapshots it would send don't carry `pylond`'s
+        // registration, and the hosts' counters may differ (`spec/12-snapshot-restore.md` §3.6).
+        if self
+            .vm_config
+            .as_ref()
+            .is_some_and(|config| config.lock().unwrap().pylon.is_some())
+        {
+            return Err(MigratableError::MigrateSend(anyhow!(
+                PYLON_MIGRATION_REFUSED
+            )));
         }
 
         send_data_migration

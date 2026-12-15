@@ -722,10 +722,11 @@ impl Snapshottable for Vcpu {
     }
 
     fn snapshot(&mut self) -> result::Result<Snapshot, MigratableError> {
-        let saved_state = self
+        let mut saved_state = self
             .vcpu
             .state()
             .map_err(|e| MigratableError::Snapshot(anyhow!("Could not get vCPU state {e:?}")))?;
+        pylon::save_parked_vcpu_as_runnable(self.id, &mut saved_state);
 
         Ok(Snapshot::from_data(SnapshotData::new_from_state(
             &saved_state,
