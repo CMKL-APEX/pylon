@@ -94,14 +94,15 @@ But:
   just the module ([#56](https://github.com/CMKL-APEX/pylon/issues/56)).
 - **Counter scaling.** `pylond` converts the guest's counter values
   with the offset the VMM measures, assuming the guest counter runs at
-  the host's rate. A VM restored with a different TSC rate would break
-  that, but restore doesn't support Pylon yet anyway.
+  the host's rate. A VM restored on a host with a different counter rate
+  would break that; restore is tested on the same host only.
 - **The shared page's address.** The page is no longer reported to the
   guest as RAM, and the layout declares it, but it still sits at the fixed
   address `0xFEDF_0000` instead of a PCI BAR ([#59](https://github.com/CMKL-APEX/pylon/issues/59)).
-- **Lifecycle.** Snapshot and live migration are refused with
-  `--pylon` ([#61](https://github.com/CMKL-APEX/pylon/issues/61)), and so
-  is resizing the vCPUs ([#60](https://github.com/CMKL-APEX/pylon/issues/60)).
+- **Lifecycle.** Snapshot and restore work on one host, and a restored
+  VM registers as a new one ([spec 12](https://github.com/CMKL-APEX/pylon/blob/main/spec/12-snapshot-restore.md)).
+  Live migration is refused with `--pylon` ([#61](https://github.com/CMKL-APEX/pylon/issues/61)),
+  and so is resizing the vCPUs ([#60](https://github.com/CMKL-APEX/pylon/issues/60)).
   A `pylond` restart is handled: VMs run unmanaged while it is away,
   and register again when it is back.
 - **PCI ID.** `pylon-kick` uses a provisional ID, `0x1AF4:0x10F0`, from
@@ -124,7 +125,7 @@ The next release is `v0.0.12` ([milestone](https://github.com/CMKL-APEX/pylon/mi
 | Report critical sections from the guest. | [#56](https://github.com/CMKL-APEX/pylon/issues/56) |
 | Scale to zero on network traffic. | [#57](https://github.com/CMKL-APEX/pylon/issues/57) |
 | Move the shared page into a PCI BAR; get a PCI ID. | [#59](https://github.com/CMKL-APEX/pylon/issues/59), [#64](https://github.com/CMKL-APEX/pylon/issues/64) |
-| Lifecycle: snapshot and migration. | [#61](https://github.com/CMKL-APEX/pylon/issues/61) |
+| Lifecycle: live migration. | [#61](https://github.com/CMKL-APEX/pylon/issues/61) |
 | aarch64: the kick path on the GICv3 ITS. | [#63](https://github.com/CMKL-APEX/pylon/issues/63) |
 | MSHV: check that a signal-interrupted run returns cleanly. | [#65](https://github.com/CMKL-APEX/pylon/issues/65) |
 

@@ -46,9 +46,12 @@ warning ([Troubleshooting](../operator-guide/troubleshooting.md)).
 ## Over the API
 
 `--pylon` is part of the VM's configuration: `vm.info` shows it as a
-`pylon` object. A VMM started without `--pylon` creates a Pylon VM from
-a `vm.create` body with a `pylon` object. The object has the keys
-above, with `gpa` as a number. A missing key takes
+`pylon` object, and a snapshot's `config.json` keeps it. A VMM started
+without `--pylon` creates a Pylon VM from a `vm.create` body with a
+`pylon` object, and restores one from a snapshot that has one. The
+object has the keys above, with `gpa` as a number. To restore a copy
+next to the original, change its `vm_id` in `config.json` first
+([Snapshots and forks](../user-guide/pylon-vms.md#snapshots-and-forks)). A missing key takes
 the default above; a missing `park` is chosen for the VM's hypervisor
 when the VM is created.
 
