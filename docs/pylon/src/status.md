@@ -1,9 +1,9 @@
 # Status and roadmap
 
 This page says what works in Pylon today, what doesn't, and what is
-planned. It reflects the `v0.0.11` release (see the [release
+planned. It reflects the `v0.0.12` release (see the [release
 notes](release-notes.md)). Open work is tracked as GitHub issues on the
-[`v0.0.12` milestone](https://github.com/CMKL-APEX/pylon/milestone/5).
+[`v0.0.13` milestone](https://github.com/CMKL-APEX/pylon/milestone/6).
 The detailed tracker is
 [`spec/05-implementation-status.md`](https://github.com/CMKL-APEX/pylon/blob/main/spec/05-implementation-status.md).
 
@@ -19,6 +19,7 @@ The detailed tracker is
 | Forced revocation | When a donor misses its 8 µs deadline, `pylond` signals its vCPU thread, the VMM parks it, and the core moves. Repeated signals back off up to 1 ms. |
 | Parking inside KVM | With `--pylon park=kvm`, the default on KVM hosts (x86_64 and aarch64), a parked vCPU halts inside KVM, so an interrupt (an IPI, a timer) wakes it. `scx_pylon` runs a woken vCPU only on its own VM's CPUs, and `pylond` gives a core to a VM whose vCPU stays woken. This removes the soft lockups of VMs that hold fewer cores than they have vCPUs. See [spec 08](https://github.com/CMKL-APEX/pylon/blob/main/spec/08-park-in-kvm.md). |
 | Adaptive engine | With `--engine-mode adaptive` (opt-in, experimental), the engine sleeps between deadlines and is woken by the VMM and `scx_pylon`: `pylond` uses about 0.02–0.05 CPUs instead of a whole one, at the same work per second on bare metal ([spec 11](https://github.com/CMKL-APEX/pylon/blob/main/spec/11-adaptive-engine.md)). `poll` stays the default. |
+| Snapshot and restore | A VM with `--pylon` can be paused with parked vCPUs, snapshotted and restored on the same host; the snapshot keeps the Pylon configuration, and a restored copy registers with `pylond` under the `vm_id` in its `config.json` ([spec 12](https://github.com/CMKL-APEX/pylon/blob/main/spec/12-snapshot-restore.md)). Live migration is refused. |
 | Arbitration | Demand evaluation, urgency ordering and donor selection run every tick (see [The arbitration engine](developer-guide/arbitration.md)). Two VMs that both want every core split an odd core by moving it every 10 ms. |
 | Runtime policy | `min_cores`, `max_cores` and `priority_weight` can be changed over the control socket. `min_cores` is a floor under demand: an idle VM holds no cores. |
 | Metering | Core-microseconds, cooperative yields, forced preemptions, handoffs without park, revocation-to-park latency and woken-vCPU time per VM, over the socket and as Prometheus metrics. |
@@ -116,12 +117,12 @@ option, the default on KVM hosts, with ABI version 3 ([#51](https://github.com/C
 and fixed `scx_pylon` on large hosts and on 6.17 kernels.
 `v0.0.10` ([milestone](https://github.com/CMKL-APEX/pylon/milestone/3)) put `pylond` in a slice of its own on 6.17 kernels.
 `v0.0.11` ([milestone](https://github.com/CMKL-APEX/pylon/milestone/4)) added an opt-in adaptive engine that sleeps when idle ([#142](https://github.com/CMKL-APEX/pylon/issues/142)).
-The next release is `v0.0.12` ([milestone](https://github.com/CMKL-APEX/pylon/milestone/5)):
+`v0.0.12` ([milestone](https://github.com/CMKL-APEX/pylon/milestone/5)) added snapshot and restore of Pylon VMs ([spec 12](https://github.com/CMKL-APEX/pylon/blob/main/spec/12-snapshot-restore.md)).
+The next release is `v0.0.13` ([milestone](https://github.com/CMKL-APEX/pylon/milestone/6)):
 
 | Work | Issues |
 |---|---|
 | End more parks by a wake than by the bound. | [#52](https://github.com/CMKL-APEX/pylon/issues/52) |
-| Measure and cut scale-out latency. | [#54](https://github.com/CMKL-APEX/pylon/issues/54) |
 | Report critical sections from the guest. | [#56](https://github.com/CMKL-APEX/pylon/issues/56) |
 | Scale to zero on network traffic. | [#57](https://github.com/CMKL-APEX/pylon/issues/57) |
 | Move the shared page into a PCI BAR; get a PCI ID. | [#59](https://github.com/CMKL-APEX/pylon/issues/59), [#64](https://github.com/CMKL-APEX/pylon/issues/64) |

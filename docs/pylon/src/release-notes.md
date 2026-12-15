@@ -1,5 +1,84 @@
 # Release notes
 
+## v0.0.12
+
+Lets a VM with `--pylon` be paused, snapshotted and restored, which
+Glidex's agent sandboxes need to fork a running VM, and makes `pylond`
+hand over fewer cores before the donor parks on x86_64 hosts.
+
+### Changes since v0.0.11
+
+- **Snapshot and restore of Pylon VMs** ([spec
+  12](https://github.com/CMKL-APEX/pylon/blob/main/spec/12-snapshot-restore.md),
+  [#61](https://github.com/CMKL-APEX/pylon/issues/61);
+  [#158](https://github.com/CMKL-APEX/pylon/pull/158) to
+  [#163](https://github.com/CMKL-APEX/pylon/pull/163)). Before, the VMM
+  refused to snapshot a VM with `--pylon`. Now:
+  - **pausing works with parked vCPUs.** With `park=vmm`, a pause timed
+    out after 1 s and left the VM running but unable to resume. A vCPU
+    parked in the VMM now answers the pause and parks again on resume;
+  - **the snapshot keeps the Pylon configuration** in `config.json` and
+    the guest's view of the shared page and `pylon-kick` in the device
+    state, so a VMM started without `--pylon` restores it as a Pylon VM;
+  - **a restored VM registers with `pylond` as a new VM** under the
+    `vm_id` in `config.json`. A copy that runs next to the original
+    needs its own `vm_id`;
+  - **the `pv-pylon` guest module keeps working in a copy.** On a
+    bare-metal AMD EPYC host, a restored copy took kicks and parked
+    cooperatively as often as the original.
+
+  On that host, pausing, snapshotting and resuming a 2 GiB VM took
+  1.4 s, and each restore 0.5–0.7 s. See [Snapshots and
+  forks](user-guide/pylon-vms.md#snapshots-and-forks).
+- **The Pylon configuration is part of the VM's configuration**
+  ([#160](https://github.com/CMKL-APEX/pylon/pull/160)). `vm.create`
+  takes a `pylon` object with the same fields as `--pylon`, and
+  `vm.info` reports it. Missing fields take `--pylon`'s defaults. See
+  [`--pylon` over the API](reference/pylon-option.md#over-the-api).
+- **`scx_pylon` runs a revoked owner before woken vCPUs**
+  ([#154](https://github.com/CMKL-APEX/pylon/pull/154)). While `pylond`
+  revokes a core, the donor no longer waits for a woken vCPU's turn
+  before it can park. On a bare-metal AMD EPYC host running pipe pairs,
+  handoffs made before the donor parked fell from 75% to 57%.
+- **x86_64 hosts can lower `--force-handoff-us`**
+  ([#156](https://github.com/CMKL-APEX/pylon/pull/156),
+  [#157](https://github.com/CMKL-APEX/pylon/pull/157)). The
+  [troubleshooting guide](operator-guide/troubleshooting.md) explains
+  when 20 µs instead of the default 50 µs shortens handoffs, and when it
+  hurts. The default is unchanged. The [benchmarks
+  page](developer-guide/benchmarks.md) breaks down where an x86_64
+  handoff's time goes, which closes
+  [#54](https://github.com/CMKL-APEX/pylon/issues/54).
+- **`pylon_vm_park_latency_microseconds` counts only donors that parked
+  before the handoff**, as its help text now says. The others are in
+  `pylon_vm_handoffs_without_park_total`.
+
+### Compatibility
+
+The shared-page ABI version, the host page version and the `--pylon`
+options are unchanged, so any mix of v0.0.11's and this release's
+`pylond`, VMM and guest side works. `scx_pylon` is loaded by `pylond`,
+so the two change together.
+
+- **Snapshots** need this release's VMM to take and to restore. An
+  older VMM can't snapshot a VM with `--pylon`.
+- **The `pylon` field** in `vm.create`, `vm.info` and `config.json` is
+  new. An older VMM ignores it, so a VM created through an older VMM's
+  API with a `pylon` object runs unmanaged.
+
+### Known limits added
+
+- **Live migration is refused** for a VM with `--pylon`, on both the
+  sending and the receiving side
+  ([#61](https://github.com/CMKL-APEX/pylon/issues/61)).
+- **Restore is tested on the same host only**, and on x86_64 only. A
+  host with a different counter rate would break `pylond`'s scaling of
+  the guest's counter values.
+- **A restored VM starts with no cores** and is managed again only once
+  it registers. Until then its vCPUs run unmanaged.
+
+The known limits of v0.0.11, v0.0.9 and v0.0.8 below still apply.
+
 ## v0.0.11
 
 Adds an opt-in adaptive mode for `pylond`'s engine, which sleeps when
