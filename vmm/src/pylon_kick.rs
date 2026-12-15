@@ -665,7 +665,6 @@ mod tests {
     }
 
     /// Writes the MSI-X message control register through config space.
-    #[cfg(all(target_arch = "x86_64", feature = "kvm"))]
     fn set_msix_control(device: &mut PylonKickDevice, value: u16) {
         let mut cap = (device.read_config_register(13) & 0xfc) as usize;
         while device.read_config_register(cap / 4) & 0xff != 0x11 {
