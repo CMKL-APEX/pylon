@@ -235,9 +235,8 @@ for Cloud Hypervisor.
   after a restore, on x86_64 and aarch64. *x86_64 answered (§9);
   aarch64 untested.*
 - **V3** That a restored guest's `pylon-kick` driver keeps working:
-  vectors, kicks and cooperative parks with `pv-pylon`. *Open: the
-  test guests didn't load `pv-pylon`. A unit test restores the
-  configuration space and MSI-X state.*
+  vectors, kicks and cooperative parks with `pv-pylon`. *Answered on
+  x86_64 (§9.1).*
 - **V4** That a fork registers next to its running parent, `pylond`
   parks its extra vCPUs, and the parent's handoffs don't change.
   *Answered (§9), except the parent's handoff figures, which weren't
@@ -312,4 +311,30 @@ parent.
   the memory file. With idle guests and their extra vCPUs parked, each
   fork's VMM used 0.050–0.054 CPU over 30 s, and the parent's 0.056.
   Parked forks cost what an idle VM does.
+
+### 9.1 V3: `pv-pylon` after a restore (2026-12-15)
+
+The setup of §9 with `park=kvm`, `pylond --revoke-grace-us 200` (with
+the default 8 µs, every x86 park is forced, #54), and a guest that loads
+`pv-pylon` (built against its 7.0.0-38 kernel) before the agent. The
+parent ran `pipes` on 4 threads alone, then was checkpointed and
+restored twice next to itself, all three running `pipes`, so `pylond`
+moved cores between them. `pv-pylon`'s counters are from its `stats`
+file, and `pylond`'s from its metrics, 70 s after the restores:
+
+| VM | `pv-pylon` kicks / parks | `pylond` cooperative / forced parks |
+|---|---|---|
+| Parent (10), at the checkpoint | 0 / 0 | 0 / 0 |
+| Parent (10), after | 165 / 165 | 162 / 3 |
+| Fork 1 (21) | 164 / 162 | 161 / 3 |
+| Fork 2 (22) | 0 / 0 | 0 / 0 |
+
+- The parent's driver had enabled its vectors but received no kick
+  before the checkpoint, so fork 1's kicks reached its driver through
+  vectors restored from the snapshot. Its cooperative parks match the
+  parent's.
+- `pylond` never revoked a core of fork 2, which held its one minimum
+  core while the other two traded, so its driver wasn't exercised. It
+  ran `pipes` without a stall, as did fork 1.
+- aarch64 is untested, as for the rest of this spec.
 
