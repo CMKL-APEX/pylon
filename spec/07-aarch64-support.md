@@ -313,7 +313,7 @@ parallel.
 | A-T6 | `scx-pylon` arm64 build, `vmlinux.h`, live attach, guard | A-T0 | Akkarit Sangpetch (Claude Code) | `pylon/a64-t6-scx-arm64` (#28) | `DONE` | `cargo test -p scx-pylon`; `tests/live_attach.rs` on the reference host | — |
 | A-T7 | CI for aarch64 Pylon crates | A-T2, A-T3, A-T6 | Akkarit Sangpetch (Claude Code) | `pylon/a64-t7-ci` (#29) | `DONE` | Green `pylon-aarch64` job on a hosted arm64 runner | — |
 | A-T8 | aarch64 E2E + perf + book page | A-T2…A-T6 | Akkarit Sangpetch (Claude Code) | `pylon/a64-t8-bench` (#30) | `DONE` (real guests with `pylond --enable-scx` under load, `park=kvm` and `park=vmm`, the idle-state test and Q-A3 data; see notes. The cooperative path with `pv-pylon` in an aarch64 guest stays open) | `cargo test -p pylond --test e2e_pylon`; `pylon-bench --quick` | — |
-| A-T9 | Kick path on GICv3 ITS | spec 06 S4 | Akkarit Sangpetch (Claude Code) | `pylon/a64-t9-its-kick` | `IN_REVIEW` | Spec 06 §8 S4/S6 checks on aarch64 | S4 passes: the real-KVM kick test runs on aarch64, and in real guests every kick reached its own vCPU through the ITS. S6 measured, not met, as on x86_64. See notes. |
+| A-T9 | Kick path on GICv3 ITS | spec 06 S4 | Akkarit Sangpetch (Claude Code) | `pylon/a64-t9-its-kick` (#167) | `DONE` | Spec 06 §8 S4/S6 checks on aarch64 | Merged in #167. S4 passes: the real-KVM kick test runs on aarch64, and in real guests every kick reached its own vCPU through the ITS. S6 measured, not met, as on x86_64. See notes. |
 
 ### 9.2 Handoffs & Questions
 
