@@ -109,8 +109,6 @@ mod pci_segment;
 mod prefault;
 pub mod pylon;
 
-/// Why a VM with `--pylon` can't be migrated (`spec/12-snapshot-restore.md` §3.6).
-const PYLON_MIGRATION_REFUSED: &str = "VMs with --pylon can't be migrated yet (pylon#61)";
 pub mod pylon_kick;
 mod pylon_session;
 pub mod seccomp_filters;
@@ -1619,12 +1617,6 @@ impl Vmm {
         {
             let mut vm_config = vm_migration_config.vm_config.lock().unwrap();
 
-            if vm_config.pylon.is_some() {
-                return Err(MigratableError::MigrateReceive(
-                    PYLON_MIGRATION_REFUSED.into(),
-                ));
-            }
-
             // Device paths are invalid on the target host.
             vm_config
                 .devices
@@ -1699,6 +1691,16 @@ impl Vmm {
                 .map_err(VmSetupError::ApplyLandlock)
                 .map_err(|e| MigratableError::MigrateReceive(e.into()))?;
         }
+
+        // Before the memory manager maps Pylon's shared page. The VM registers with `pylond`
+        // once its state is restored (`spec/13-live-migration.md` §3.1).
+        pylon::configure_for_migrated_vm(
+            vm_config.pylon.as_ref(),
+            vm_config.cpus.boot_vcpus,
+            vm_config.cpus.max_vcpus,
+            self.hypervisor.hypervisor_type(),
+        )
+        .map_err(|e| MigratableError::MigrateReceive(e.into()))?;
 
         let vm = Vm::create_hypervisor_vm(self.hypervisor.as_ref(), (&*vm_config).into()).map_err(
             |e| MigratableError::MigrateReceive(VmSetupError::CreateHypervisorVm(e).into()),
@@ -1827,6 +1829,10 @@ impl Vmm {
             vm.restore(&snapshot, clock_restore_mode)
                 .map_err(VmSetupError::RestoreVm)
                 .map_err(|e| MigratableError::MigrateReceive(e.into()))?;
+
+            // A VM that `pylond` won't manage here fails the migration, so the source resumes
+            // it where it was managed (`spec/13-live-migration.md` §3.2).
+            pylon::register_migrated_vm().map_err(|e| MigratableError::MigrateReceive(e.into()))?;
 
             Ok(vm)
         })?;
@@ -2221,6 +2227,11 @@ impl Vmm {
             Ok(snapshot)
         })?;
 
+        // The VM is paused. Leaving `pylond` frees its cores and its `vm_id`, which the
+        // destination registers once it has restored this state (`spec/13-live-migration.md`
+        // §3.3). A failed migration joins again.
+        pylon::leave_pylond();
+
         let (_, send_snapshot_duration) =
             measure_ok(|| transport::send_state(&mut socket, &vm_snapshot))?;
 
@@ -2508,6 +2519,9 @@ impl Vmm {
         } = migration_worker_handle.join();
 
         let mut try_resume_vm_after_failed_migration = |mut vm: Vm| {
+            // The VM stays here: register it with `pylond` again (`spec/13-live-migration.md`
+            // §3.3).
+            pylon::rejoin_pylond();
             if let Err(e) = vm.notify_failed_migration() {
                 warn!(
                     "Failed to notify VM's components the migration was aborted: {}",
@@ -2545,6 +2559,7 @@ impl Vmm {
         match migration_res {
             Ok(()) if config.preserve_source => {
                 // Give the source VM back to the VMM.
+                pylon::rejoin_pylond();
                 self.vm = VmOwnership::Owned(vm);
             }
             Ok(()) => {
@@ -3749,10 +3764,13 @@ impl RequestHandler for Vmm {
                     flatten_error_chain_to_string(e)
                 );
                 event!("vm", "migration-receive-failed");
+                // Frees the VM's `vm_id` at once (`spec/13-live-migration.md` §3.2).
+                pylon::leave_pylond();
                 let vm = self.vm.take_owned_or(VmError::VmNotCreated);
                 if let Ok(mut vm) = vm {
                     vm.shutdown();
                 }
+                pylon::clear_global_state();
                 self.vm_config = None;
             })
     }
@@ -3784,16 +3802,6 @@ impl RequestHandler for Vmm {
                     MigrationSendError::VmNotRunning.into(),
                 ));
             }
-        }
-
-        // Before anything is sent: the device snapshots it would send don't carry `pylond`'s
-        // registration, and the hosts' counters may differ (`spec/12-snapshot-restore.md` §3.6).
-        if self
-            .vm_config
-            .as_ref()
-            .is_some_and(|config| config.lock().unwrap().pylon.is_some())
-        {
-            return Err(MigratableError::MigrateSend(PYLON_MIGRATION_REFUSED.into()));
         }
 
         send_data_migration

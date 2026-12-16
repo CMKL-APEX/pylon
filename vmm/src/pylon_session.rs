@@ -5,7 +5,8 @@
 
 //! The `pylon-session` thread: registers the VM with `pylond`, finds out when `pylond` goes
 //! away, runs the VM unmanaged until a `pylond` listens again, and registers it again
-//! (`spec/10-pylond-restart.md`).
+//! (`spec/10-pylond-restart.md`). Around a live migration, it also leaves `pylond` and joins
+//! it again, and reports a destination's first registration (`spec/13-live-migration.md`).
 
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
@@ -13,8 +14,10 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fs, io, thread};
 
 use log::{info, warn};
@@ -33,15 +36,87 @@ const WAKE_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 /// `pylond` turned away at its connection limit, before it waits for a new socket.
 const MAX_RETRIES: u32 = 5;
 
-/// Starts the `pylon-session` thread for `state`, which ends once `state` is dropped.
+/// How long a reported first registration retries a `vm_id` that `pylond` says is taken: an
+/// older `pylond` frees a migration source's id only at its next prune, a second after the
+/// source leaves (`spec/13-live-migration.md` §3.4).
+const TAKEN_RETRY_FOR: Duration = Duration::from_secs(2);
+
+/// How often a reported first registration retries a taken `vm_id`.
+const TAKEN_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Part of `pylond`'s answer to a registration whose `vm_id` a running VMM holds.
+const TAKEN_REASON: &str = "already registered this vm_id";
+
+/// The outcome of a first registration that the VMM waits for: `Ok` once `pylond` accepted
+/// the VM, the reason it didn't otherwise.
+pub(crate) type Report = Sender<Result<(), Error>>;
+
+/// What the VMM asks of the session thread around a live migration: to leave `pylond`, and
+/// to join it again (`spec/13-live-migration.md` §3.3).
+pub(crate) struct SessionControl {
+    /// Written when `leaving` changes.
+    evt: EventFd,
+    /// Set while the VM must not be registered.
+    leaving: AtomicBool,
+    /// Set by the session thread once it has closed its session for a leave.
+    left: Mutex<bool>,
+    left_changed: Condvar,
+}
+
+impl SessionControl {
+    pub(crate) fn new() -> io::Result<Self> {
+        Ok(Self {
+            evt: EventFd::new(libc::EFD_NONBLOCK)?,
+            leaving: AtomicBool::new(false),
+            left: Mutex::new(false),
+            left_changed: Condvar::new(),
+        })
+    }
+
+    /// Asks the session thread to close the VM's session and not to register it again, and
+    /// waits up to `timeout` until it has. Returns whether it has.
+    pub(crate) fn leave(&self, timeout: Duration) -> bool {
+        let mut left = self.left.lock().unwrap();
+        *left = false;
+        self.leaving.store(true, Ordering::SeqCst);
+        let _ = self.evt.write(1);
+        let (left, _) = self
+            .left_changed
+            .wait_timeout_while(left, timeout, |left| !*left)
+            .unwrap();
+        *left
+    }
+
+    /// Lets the session thread register the VM again after `leave`. Does nothing otherwise.
+    pub(crate) fn rejoin(&self) {
+        if self.leaving.swap(false, Ordering::SeqCst) {
+            let _ = self.evt.write(1);
+        }
+    }
+
+    fn is_leaving(&self) -> bool {
+        self.leaving.load(Ordering::SeqCst)
+    }
+
+    fn acknowledge_leave(&self) {
+        *self.left.lock().unwrap() = true;
+        self.left_changed.notify_all();
+    }
+}
+
+/// Starts the `pylon-session` thread for `state`, which ends once `state` is dropped. With
+/// `report`, the thread sends the outcome of its first registration there, and ends if it
+/// fails instead of waiting for a `pylond`.
 pub(crate) fn spawn(
     state: Weak<PylonVmmState>,
     socket_path: PathBuf,
     stop: Arc<EventFd>,
+    control: Arc<SessionControl>,
+    report: Option<Report>,
 ) -> io::Result<()> {
     thread::Builder::new()
         .name("pylon-session".to_owned())
-        .spawn(move || run(&state, &socket_path, &stop))
+        .spawn(move || run(&state, &socket_path, &stop, &control, report))
         .map(drop)
 }
 
@@ -62,9 +137,9 @@ enum Attempt {
     /// it goes away, so there is nothing more to do.
     NoSession,
     /// Refused, or nothing listens at the socket: wait for a new socket.
-    Refused,
+    Refused(Error),
     /// No reply: try again soon.
-    NoReply,
+    NoReply(Error),
 }
 
 fn attempt(state: &PylonVmmState, socket_path: &Path) -> Attempt {
@@ -93,29 +168,70 @@ fn attempt(state: &PylonVmmState, socket_path: &Path) -> Attempt {
                 "Pylon: failed to register VM {vm_id} with pylond at {socket_path:?}: {e}; it \
                  runs unmanaged until a pylond listens there again"
             );
-            Attempt::Refused
+            Attempt::Refused(e)
         }
         Err(e) => {
             warn!("Pylon: failed to register VM {vm_id} with pylond at {socket_path:?}: {e}");
-            Attempt::NoReply
+            Attempt::NoReply(e)
         }
     };
     state.set_unmanaged();
     attempt
 }
 
-fn run(state: &Weak<PylonVmmState>, socket_path: &Path, stop: &EventFd) {
+/// Sends `outcome` to `report`, if the VMM waits for it, once.
+fn send_report(report: &mut Option<Report>, outcome: Result<(), Error>) {
+    if let Some(report) = report.take() {
+        let _ = report.send(outcome);
+    }
+}
+
+fn run(
+    state: &Weak<PylonVmmState>,
+    socket_path: &Path,
+    stop: &EventFd,
+    control: &SessionControl,
+    mut report: Option<Report>,
+) {
     let watch = DirWatch::new(socket_path)
         .inspect_err(|e| warn!("Pylon: can't watch for the pylond socket {socket_path:?}: {e}"))
         .ok();
     // The socket last tried, which isn't tried again unless a registration had no reply.
     let mut tried = None;
     let mut retries = 0;
+    let taken_until = Instant::now() + TAKEN_RETRY_FOR;
     loop {
+        if control.is_leaving() {
+            // A live migration's source, paused: no session, and no registration until the
+            // VMM asks for one again (`spec/13-live-migration.md` §3.3).
+            let Some(vmm) = state.upgrade() else {
+                return;
+            };
+            vmm.set_unmanaged();
+            drop(vmm);
+            control.acknowledge_leave();
+            if let Wait::Stop = wait_for(watch.as_ref(), stop, &control.evt, SOCKET_POLL_INTERVAL) {
+                return;
+            }
+            // Joining again tries the socket at once.
+            tried = None;
+            retries = 0;
+            continue;
+        }
         let Some(vmm) = state.upgrade() else {
             return;
         };
         let identity = socket_identity(socket_path);
+        if identity.is_none() && report.is_some() {
+            send_report(
+                &mut report,
+                Err(Error::DaemonConnect(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "the socket doesn't exist",
+                ))),
+            );
+            return;
+        }
         let mut wait = SOCKET_POLL_INTERVAL;
         if identity.is_some() && (identity != tried || retries > 0) {
             if !vmm.all_vcpus_running() {
@@ -123,20 +239,31 @@ fn run(state: &Weak<PylonVmmState>, socket_path: &Path, stop: &EventFd) {
                 // (`spec/10-pylond-restart.md` §6 V5).
                 vmm.wake_parked_vcpus();
                 drop(vmm);
-                match wait_for(watch.as_ref(), stop, WAKE_RETRY_INTERVAL) {
+                match wait_for(watch.as_ref(), stop, &control.evt, WAKE_RETRY_INTERVAL) {
                     Wait::Stop => return,
                     Wait::Created => tried = None,
-                    Wait::Timeout => {}
+                    Wait::Timeout | Wait::Control => {}
                 }
                 continue;
             }
             tried = identity;
             match attempt(&vmm, socket_path) {
                 Attempt::Session(stream) => {
+                    send_report(&mut report, Ok(()));
                     retries = 0;
                     drop(vmm);
-                    if !wait_for_end(&stream, stop) {
-                        return;
+                    let end = loop {
+                        match wait_for_end(&stream, stop, &control.evt) {
+                            // A join asked for after a leave the thread hadn't seen yet.
+                            End::Control if !control.is_leaving() => {}
+                            end => break end,
+                        }
+                    };
+                    match end {
+                        End::Stop => return,
+                        // Dropping the stream ends the session; the loop's start leaves.
+                        End::Control => continue,
+                        End::Closed => {}
                     }
                     let Some(vmm) = state.upgrade() else {
                         return;
@@ -150,11 +277,28 @@ fn run(state: &Weak<PylonVmmState>, socket_path: &Path, stop: &EventFd) {
                     }
                     continue;
                 }
-                Attempt::NoSession => return,
-                Attempt::Refused => retries = 0,
-                Attempt::NoReply => {
+                Attempt::NoSession => {
+                    send_report(&mut report, Ok(()));
+                    return;
+                }
+                Attempt::Refused(e) => {
+                    retries = 0;
+                    if report.is_some() {
+                        if !is_taken(&e) || Instant::now() >= taken_until {
+                            send_report(&mut report, Err(e));
+                            return;
+                        }
+                        tried = None;
+                        wait = TAKEN_RETRY_INTERVAL;
+                    }
+                }
+                Attempt::NoReply(e) => {
                     retries += 1;
                     if retries > MAX_RETRIES {
+                        if report.is_some() {
+                            send_report(&mut report, Err(e));
+                            return;
+                        }
                         retries = 0;
                     } else {
                         wait = retry_delay();
@@ -163,14 +307,19 @@ fn run(state: &Weak<PylonVmmState>, socket_path: &Path, stop: &EventFd) {
             }
         }
         drop(vmm);
-        match wait_for(watch.as_ref(), stop, wait) {
+        match wait_for(watch.as_ref(), stop, &control.evt, wait) {
             Wait::Stop => return,
             // The socket's name was created or moved into place: a new `pylond`, whatever
             // its identity.
             Wait::Created => tried = None,
-            Wait::Timeout => {}
+            Wait::Timeout | Wait::Control => {}
         }
     }
+}
+
+/// Whether `pylond` refused a registration because a running VMM holds its `vm_id`.
+fn is_taken(e: &Error) -> bool {
+    matches!(e, Error::DaemonRejected(reason) if reason.contains(TAKEN_REASON))
 }
 
 /// Between 100 ms and 1 s, varying between VMMs, so that VMMs turned away together don't
@@ -211,15 +360,23 @@ fn poll_in(fds: &[RawFd], timeout: Option<Duration>) -> Vec<bool> {
 enum Wait {
     /// The VMM state is gone (`stop`).
     Stop,
+    /// The VMM asked to leave `pylond` or to join it again (`SessionControl`).
+    Control,
     /// A file of the socket's name was created or moved into its directory.
     Created,
     /// The timeout passed, or something else changed in the directory.
     Timeout,
 }
 
-/// Waits up to `timeout` or until something is created in the socket's directory.
-fn wait_for(watch: Option<&DirWatch>, stop: &EventFd, timeout: Duration) -> Wait {
-    let mut fds = vec![stop.as_raw_fd()];
+/// Waits up to `timeout`, until something is created in the socket's directory, or until
+/// `control` is written.
+fn wait_for(
+    watch: Option<&DirWatch>,
+    stop: &EventFd,
+    control: &EventFd,
+    timeout: Duration,
+) -> Wait {
+    let mut fds = vec![stop.as_raw_fd(), control.as_raw_fd()];
     if let Some(watch) = watch {
         fds.push(watch.fd.as_raw_fd());
     }
@@ -227,7 +384,11 @@ fn wait_for(watch: Option<&DirWatch>, stop: &EventFd, timeout: Duration) -> Wait
     if ready[0] {
         return Wait::Stop;
     }
-    if ready.get(1) == Some(&true)
+    if ready[1] {
+        let _ = control.read();
+        return Wait::Control;
+    }
+    if ready.get(2) == Some(&true)
         && let Some(watch) = watch
         && watch.drain()
     {
@@ -236,24 +397,40 @@ fn wait_for(watch: Option<&DirWatch>, stop: &EventFd, timeout: Duration) -> Wait
     Wait::Timeout
 }
 
-/// Waits until `pylond` closes the session. Returns `false` once the VMM state is gone
-/// (`stop`).
-fn wait_for_end(stream: &UnixStream, stop: &EventFd) -> bool {
+/// How a session ended.
+enum End {
+    /// The VMM state is gone (`stop`).
+    Stop,
+    /// The VMM asked to leave `pylond` (`SessionControl`).
+    Control,
+    /// `pylond` closed the session.
+    Closed,
+}
+
+/// Waits until `pylond` closes the session, the VMM state is gone, or `control` is written.
+fn wait_for_end(stream: &UnixStream, stop: &EventFd, control: &EventFd) -> End {
     let mut buf = [0u8; 64];
     loop {
-        let ready = poll_in(&[stop.as_raw_fd(), stream.as_raw_fd()], None);
+        let ready = poll_in(
+            &[stop.as_raw_fd(), control.as_raw_fd(), stream.as_raw_fd()],
+            None,
+        );
         if ready[0] {
-            return false;
+            return End::Stop;
         }
-        if !ready[1] {
+        if ready[1] {
+            let _ = control.read();
+            return End::Control;
+        }
+        if !ready[2] {
             continue;
         }
         // `pylond` sends nothing over a session: anything it sends is read and dropped.
         match io::Read::read(&mut &*stream, &mut buf) {
-            Ok(0) => return true,
+            Ok(0) => return End::Closed,
             Ok(_) => continue,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return true,
+            Err(_) => return End::Closed,
         }
     }
 }

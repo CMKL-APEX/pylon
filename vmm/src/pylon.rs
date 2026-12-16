@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::ptr::{NonNull, null_mut};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering, fence};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use std::{fmt, io, mem, ptr, result};
 
@@ -151,7 +151,31 @@ pub enum Error {
     /// `pylond` refused the VM's registration.
     #[error("pylond rejected the registration: {0}")]
     DaemonRejected(String),
+
+    /// The session thread didn't report a registration in time.
+    #[error("pylond didn't answer the registration within {0:?}")]
+    DaemonNoAnswer(Duration),
+
+    /// A restored vCPU's TSC runs at another rate than this host's, which `pylond` can't
+    /// convert the guest's timer deadlines across (`spec/13-live-migration.md` §3.5).
+    #[error(
+        "The VM's TSC runs at {saved_khz} kHz and this host's at {host_khz} kHz; Pylon VMs need hosts with the same TSC rate"
+    )]
+    CounterRate { saved_khz: u32, host_khz: u32 },
 }
+
+/// How long a live migration's destination waits for its first registration
+/// (`spec/13-live-migration.md` §3.2): the session thread's retries of a taken `vm_id` and of
+/// registrations without a reply fit in it.
+const REGISTER_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a live migration's source waits for its session thread to leave `pylond`.
+const LEAVE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The difference in TSC rate, in parts per million, beyond which KVM scales a restored
+/// vCPU's TSC (its `tsc_tolerance_ppm`), and Pylon refuses the restore.
+#[cfg(all(feature = "kvm", target_arch = "x86_64"))]
+const TSC_RATE_TOLERANCE_PPM: u64 = 250;
 
 /// How long the VMM waits for `pylond`'s reply to its registration.
 const DAEMON_REPLY_TIMEOUT: Duration = Duration::from_secs(1);
@@ -422,6 +446,12 @@ pub struct PylonVmmState {
     engine_doorbell: Mutex<Option<File>>,
     /// Set once `register` has run, so that a VM rebooted in the same process registers once.
     registered: AtomicBool,
+    /// Set for a live migration's destination, which registers once its state is restored
+    /// rather than when its memory is set up (`spec/13-live-migration.md` §3.1).
+    registration_deferred: AtomicBool,
+    /// Asks the session thread to leave `pylond` and to join it again
+    /// (`spec/13-live-migration.md` §3.3).
+    session_control: Arc<pylon_session::SessionControl>,
 }
 
 /// Ends a park inside KVM that nothing else ends (`spec/08-park-in-kvm.md` §3.6).
@@ -620,6 +650,10 @@ impl PylonVmmState {
             engine_doorbell: Mutex::new(None),
             session_stop: Arc::new(EventFd::new(libc::EFD_NONBLOCK).map_err(Error::EventFdCreate)?),
             registered: AtomicBool::new(false),
+            registration_deferred: AtomicBool::new(false),
+            session_control: Arc::new(
+                pylon_session::SessionControl::new().map_err(Error::EventFdCreate)?,
+            ),
         });
 
         Ok(state)
@@ -632,6 +666,9 @@ impl PylonVmmState {
     /// Not part of `new`, which runs while the command line is parsed, before the logger is
     /// installed: a failed registration has to show in the VMM's log.
     pub fn register(self: &Arc<Self>) {
+        if self.registration_deferred.load(Ordering::Acquire) {
+            return;
+        }
         let Some(socket_path) = self.config.socket.clone() else {
             return;
         };
@@ -645,16 +682,73 @@ impl PylonVmmState {
                 self.config.vm_id
             );
         }
-        if let Err(e) = pylon_session::spawn(
-            Arc::downgrade(self),
-            socket_path,
-            Arc::clone(&self.session_stop),
-        ) {
+        if let Err(e) = self.start_session(socket_path, None) {
             warn!(
                 "Pylon: failed to start the pylond session thread; VM {} runs unmanaged: {e}",
                 self.config.vm_id
             );
         }
+    }
+
+    fn start_session(
+        self: &Arc<Self>,
+        socket_path: PathBuf,
+        report: Option<pylon_session::Report>,
+    ) -> io::Result<()> {
+        pylon_session::spawn(
+            Arc::downgrade(self),
+            socket_path,
+            Arc::clone(&self.session_stop),
+            Arc::clone(&self.session_control),
+            report,
+        )
+    }
+
+    /// Makes `register` do nothing, for a live migration's destination, which registers with
+    /// `register_and_wait` once its state is restored (`spec/13-live-migration.md` §3.1).
+    pub fn defer_registration(&self) {
+        self.registration_deferred.store(true, Ordering::Release);
+    }
+
+    /// Registers the VM with `pylond` from the session thread, as `register` does, and waits
+    /// for the outcome. A VM that `pylond` refuses, or that finds no `pylond`, isn't run
+    /// unmanaged: the error is returned and the session thread ends
+    /// (`spec/13-live-migration.md` §3.2). A VM without `socket=` has nothing to register.
+    pub fn register_and_wait(self: &Arc<Self>) -> result::Result<(), Error> {
+        let Some(socket_path) = self.config.socket.clone() else {
+            return Ok(());
+        };
+        if self.registered.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let (report, outcome) = mpsc::channel();
+        self.start_session(socket_path, Some(report))
+            .map_err(Error::DaemonRegister)?;
+        outcome
+            .recv_timeout(REGISTER_WAIT_TIMEOUT)
+            .unwrap_or(Err(Error::DaemonNoAnswer(REGISTER_WAIT_TIMEOUT)))
+    }
+
+    /// Ends the VM's `pylond` session and keeps it unregistered until `rejoin`, for a live
+    /// migration's source just before it sends its state (`spec/13-live-migration.md` §3.3).
+    /// `pylond` frees the VM's cores and its `vm_id`. Waits until the session is closed.
+    pub fn leave(&self) {
+        if !self.registered.load(Ordering::Acquire) {
+            return;
+        }
+        if self.session_control.leave(LEAVE_TIMEOUT) {
+            info!("Pylon: VM {} left pylond", self.config.vm_id);
+        } else {
+            warn!(
+                "Pylon: VM {} didn't leave pylond within {LEAVE_TIMEOUT:?}",
+                self.config.vm_id
+            );
+        }
+    }
+
+    /// Registers the VM again after `leave`, as after a `pylond` restart. Doesn't wait.
+    pub fn rejoin(&self) {
+        self.session_control.rejoin();
     }
 
     /// Where vCPUs park, for logs.
@@ -1812,6 +1906,45 @@ pub fn global_state() -> Option<Arc<PylonVmmState>> {
     GLOBAL_PYLON_STATE.lock().unwrap().as_ref().map(Arc::clone)
 }
 
+/// Hook for `vm_receive_config` (`vmm/src/lib.rs`): installs the Pylon state of a VM that a live
+/// migration brings, with its registration deferred until its state is restored
+/// (`spec/13-live-migration.md` §3.1). A state left from an earlier VM is replaced.
+pub fn configure_for_migrated_vm(
+    config: Option<&PylonConfig>,
+    boot_vcpus: u32,
+    max_vcpus: u32,
+    hypervisor_type: HypervisorType,
+) -> result::Result<(), Error> {
+    clear_global_state();
+    configure_for_vm(config, boot_vcpus, max_vcpus, hypervisor_type)?;
+    if let Some(state) = global_state() {
+        state.defer_registration();
+    }
+    Ok(())
+}
+
+/// Hook for `vm_receive_state` (`vmm/src/lib.rs`): registers a migrated VM once its state is
+/// restored, and returns why it couldn't (`PylonVmmState::register_and_wait`).
+pub fn register_migrated_vm() -> result::Result<(), Error> {
+    global_state().map_or(Ok(()), |state| state.register_and_wait())
+}
+
+/// Hook for a live migration's source (`vmm/src/lib.rs`): leaves `pylond` before the VM's
+/// state is sent (`PylonVmmState::leave`).
+pub fn leave_pylond() {
+    if let Some(state) = global_state() {
+        state.leave();
+    }
+}
+
+/// Hook for a live migration's source whose VM stays (`vmm/src/lib.rs`): joins `pylond` again
+/// (`PylonVmmState::rejoin`).
+pub fn rejoin_pylond() {
+    if let Some(state) = global_state() {
+        state.rejoin();
+    }
+}
+
 /// Clears and shuts down any installed global `PylonVmmState`.
 pub fn clear_global_state() {
     if let Some(prev) = GLOBAL_PYLON_STATE.lock().unwrap().take() {
@@ -1820,8 +1953,9 @@ pub fn clear_global_state() {
 }
 
 /// Hook for `MemoryManager::new` (`vmm/src/memory_manager.rs`): maps the Pylon shared page
-/// into guest physical memory if `--pylon` is active, then registers the VM with `pylond`. The
-/// returned region must live as long as the VM.
+/// into guest physical memory if `--pylon` is active, then registers the VM with `pylond`,
+/// unless it is a live migration's destination, which registers later. The returned region
+/// must live as long as the VM.
 pub fn setup_memory_region(
     vm: &Arc<dyn Vm>,
     memory_slots: &Arc<MemorySlotAllocator>,
@@ -1888,6 +2022,41 @@ pub fn save_parked_vcpu_as_runnable(vcpu_id: u32, state: &mut hypervisor::CpuSta
 /// Without KVM, no vCPU parks inside KVM.
 #[cfg(not(all(feature = "kvm", any(target_arch = "x86_64", target_arch = "aarch64"))))]
 pub fn save_parked_vcpu_as_runnable(_vcpu_id: u32, _state: &mut hypervisor::CpuState) {}
+
+/// Hook for `Vcpu::restore` (`vmm/src/cpu.rs`), before the saved state is set: refuses to
+/// restore a Pylon VM's vCPU whose saved TSC rate differs from `host_khz`, the rate of a new
+/// vCPU on this host, by more than KVM's tolerance. KVM would scale the guest's TSC, and
+/// `pylond`, which converts the guest's timer deadlines with an offset only, would place them
+/// wrongly (`spec/13-live-migration.md` §3.5). A state without a rate passes.
+#[cfg(all(feature = "kvm", target_arch = "x86_64"))]
+pub fn check_counter_rate(
+    host_khz: Option<u32>,
+    state: &hypervisor::CpuState,
+) -> result::Result<(), Error> {
+    if global_state().is_none() {
+        return Ok(());
+    }
+    #[allow(irrefutable_let_patterns, reason = "with KVM the only backend")]
+    let hypervisor::CpuState::Kvm(state) = state else {
+        return Ok(());
+    };
+    match (state.tsc_khz, host_khz) {
+        (Some(saved_khz), Some(host_khz)) if !tsc_rates_match(saved_khz, host_khz) => {
+            Err(Error::CounterRate {
+                saved_khz,
+                host_khz,
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Whether KVM runs a vCPU saved with a `saved_khz` TSC at the host's `host_khz` unscaled.
+#[cfg(all(feature = "kvm", target_arch = "x86_64"))]
+fn tsc_rates_match(saved_khz: u32, host_khz: u32) -> bool {
+    u64::from(saved_khz.abs_diff(host_khz)) * 1_000_000
+        <= TSC_RATE_TOLERANCE_PPM * u64::from(host_khz)
+}
 
 /// Hook for `CpuManager::shutdown` (`vmm/src/cpu.rs`): wakes any Pylon-parked vCPU threads.
 pub fn shutdown_all() {
@@ -2652,6 +2821,112 @@ mod tests {
         wait_until("the VM is managed again", || state.is_managed());
         drop(session);
         wait_until("the VM is unmanaged again", || !state.is_managed());
+    }
+
+    /// A live migration's destination registers only when asked, and finds out whether
+    /// `pylond` took it: a missing socket and a refusal are errors, and the VM stays unmanaged
+    /// (`spec/13-live-migration.md` §3.2).
+    #[test]
+    fn test_a_migrated_vm_registers_when_asked_and_reports_the_outcome() {
+        let dir = TempDir::new().unwrap();
+        let sock_path = dir.path().join("pylond.sock");
+        let new_state = || {
+            let cfg =
+                PylonConfig::parse(&format!("park=vmm,socket={},vm_id=95", sock_path.display()))
+                    .unwrap();
+            let state = PylonVmmState::new(&cfg, 1, 1).unwrap();
+            state.defer_registration();
+            state
+        };
+
+        // No `pylond`.
+        let state = new_state();
+        state.register();
+        assert!(matches!(
+            state.register_and_wait(),
+            Err(Error::DaemonConnect(_))
+        ));
+        assert!(!state.is_managed());
+
+        // A `pylond` that refuses the VM.
+        let server = serve_one_registration(
+            UnixListener::bind(&sock_path).unwrap(),
+            br#"{"accepted":false,"message":"needs scx_pylon"}"#,
+        );
+        let state = new_state();
+        let outcome = state.register_and_wait();
+        assert!(
+            matches!(&outcome, Err(Error::DaemonRejected(m)) if m == "needs scx_pylon"),
+            "{outcome:?}"
+        );
+        assert!(!state.is_managed());
+
+        // A `pylond` that holds the `vm_id` for a moment, as an older one does after the
+        // source left, and then takes the VM.
+        let (_, _, listener) = server.join().unwrap();
+        let server = serve_one_registration(
+            listener,
+            br#"{"accepted":false,"message":"a running VMM already registered this vm_id"}"#,
+        );
+        let state = new_state();
+        let session = thread::spawn({
+            let state = Arc::clone(&state);
+            move || {
+                let (_, _, listener) = server.join().unwrap();
+                let session = accept_session(&listener);
+                (state.is_managed(), session, listener)
+            }
+        });
+        state.register_and_wait().unwrap();
+        assert!(state.is_managed());
+        let (_, _session, _listener) = session.join().unwrap();
+    }
+
+    /// A live migration's source leaves `pylond` and isn't registered again until it asks
+    /// to join (`spec/13-live-migration.md` §3.3).
+    #[test]
+    fn test_a_vm_leaves_pylond_and_joins_it_again() {
+        let dir = TempDir::new().unwrap();
+        let sock_path = dir.path().join("pylond.sock");
+        let cfg = PylonConfig::parse(&format!("park=vmm,socket={},vm_id=96", sock_path.display()))
+            .unwrap();
+        let state = PylonVmmState::new(&cfg, 1, 1).unwrap();
+        state.on_vcpu_thread_start(0, || None);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        state.register();
+        let session = accept_session(&listener);
+        wait_until("the VM is managed", || state.is_managed());
+
+        // Leaving closes the session before it returns.
+        state.leave();
+        assert!(!state.is_managed());
+        session
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        assert_eq!((&session).read(&mut [0u8; 8]).unwrap(), 0);
+
+        // No registration while left, even when the socket changes.
+        thread::sleep(Duration::from_millis(100));
+        assert!(matches!(
+            listener.accept(),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock
+        ));
+
+        // Joining registers again at once.
+        state.rejoin();
+        let _session = accept_session(&listener);
+        wait_until("the VM is managed again", || state.is_managed());
+    }
+
+    #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
+    #[test]
+    fn test_tsc_rates_match_within_kvms_tolerance() {
+        assert!(tsc_rates_match(2_994_000, 2_994_000));
+        // 250 ppm of 2.994 GHz is 748.5 kHz.
+        assert!(tsc_rates_match(2_994_748, 2_994_000));
+        assert!(tsc_rates_match(2_993_252, 2_994_000));
+        assert!(!tsc_rates_match(2_994_749, 2_994_000));
+        assert!(!tsc_rates_match(2_400_000, 2_994_000));
     }
 
     #[test]
