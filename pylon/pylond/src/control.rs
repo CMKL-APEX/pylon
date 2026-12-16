@@ -552,13 +552,15 @@ async fn handle_client_connection(
                     let session = stream.as_fd().try_clone_to_owned().map_err(Error::Io)?;
                     handle.with_session(session)
                 });
-            // A `vm_id` stays taken while the VMM that registered it runs: replacing it would
-            // leave that VM unmanaged. Plane 1 runs on one thread, and nothing below awaits,
-            // so this check and the publish can't interleave with another registration.
-            let taken = vm_snapshot
-                .load()
-                .iter()
-                .any(|vm| vm.vm_id() == req.vm_id && vm.vmm_exited() != Some(true));
+            // A `vm_id` stays taken while the VMM that registered it runs and keeps its session
+            // open: replacing it would leave that VM unmanaged. A VMM that closed its session,
+            // such as the source of a live migration, has let it go, before the next prune
+            // removes it (`spec/13-live-migration.md` §3.4). Plane 1 runs on one thread, and
+            // nothing below awaits, so this check and the publish can't interleave with another
+            // registration.
+            let taken = vm_snapshot.load().iter().any(|vm| {
+                vm.vm_id() == req.vm_id && vm.vmm_exited() != Some(true) && !vm.session_closed()
+            });
             let handle = if taken {
                 Err(Error::InvalidRegistration {
                     vm_id: req.vm_id,
@@ -1253,6 +1255,55 @@ mod tests {
         assert!(registered.load()[0].session_closed());
         assert_eq!(ControlPlane::remove_exited_vms(&registered), 1);
         assert!(registered.load().is_empty());
+    }
+
+    /// A running VMM keeps its `vm_id` while its session is open. Once it closes the session,
+    /// as a live migration's source does, another VMM may register the id at once, before the
+    /// prune removes the first registration (`spec/13-live-migration.md` §3.4).
+    #[tokio::test]
+    async fn a_closed_session_frees_the_vm_id() {
+        let mut rig = build_test_vm(1, 1, 0, 1, 1);
+        rig.req.session = true;
+        let snapshot = Arc::new(VmSnapshot::from_pointee(Vec::new()));
+        let (resp, source) = register_into(&rig, &snapshot).await;
+        assert!(resp.accepted, "{}", resp.message);
+
+        let (resp, _refused) = register_into(&rig, &snapshot).await;
+        assert!(!resp.accepted);
+        assert!(
+            resp.message.contains("already registered"),
+            "{}",
+            resp.message
+        );
+
+        drop(source);
+        let (resp, _destination) = register_into(&rig, &snapshot).await;
+        assert!(resp.accepted, "{}", resp.message);
+        assert_eq!(snapshot.load().len(), 1);
+        assert!(!snapshot.load()[0].session_closed());
+    }
+
+    /// Registers `rig`'s VM into `snapshot` and returns the reply and the VMM's end of the
+    /// connection.
+    async fn register_into(
+        rig: &TestVmRig,
+        snapshot: &Arc<VmSnapshot>,
+    ) -> (VmRegistrationResponse, StdUnixStream) {
+        let (vmm, daemon) = StdUnixStream::pair().unwrap();
+        let mut fds = vec![rig.shm_fd.as_raw_fd()];
+        fds.extend(rig.kick_fds.iter().map(AsRawFd::as_raw_fd));
+        fds.extend(rig.wake_fds.iter().map(AsRawFd::as_raw_fd));
+        let payload = serde_json::to_vec(&rig.req).unwrap();
+        send_msg_with_fds(vmm.as_raw_fd(), &payload, &fds).unwrap();
+
+        daemon.set_nonblocking(true).unwrap();
+        let daemon = UnixStream::from_std(daemon).unwrap();
+        handle_client_connection(daemon, Arc::clone(snapshot), false)
+            .await
+            .unwrap();
+        let mut line = String::new();
+        io::BufRead::read_line(&mut io::BufReader::new(&vmm), &mut line).unwrap();
+        (serde_json::from_str(&line).unwrap(), vmm)
     }
 
     /// Registers `rig`'s VM with a session and returns the reply, the registered VMs and the
