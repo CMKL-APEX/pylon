@@ -814,6 +814,10 @@ impl Vcpu {
             })
             .map_err(|e| MigratableError::Restore(e.into()))?;
 
+        #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
+        pylon::check_counter_rate(self.vcpu.tsc_khz().ok().flatten(), &state)
+            .map_err(|e| MigratableError::Restore(e.into()))?;
+
         self.vcpu
             .set_state(&state)
             .map_err(|source| MigratableCpuError::SetVcpuState {
