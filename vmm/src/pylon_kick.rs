@@ -505,6 +505,8 @@ mod tests {
     use vm_device::interrupt::InterruptSourceConfig;
 
     use super::*;
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), feature = "kvm"))]
+    use crate::interrupt::MsiInterruptManager;
     use crate::pylon::PylonConfig;
 
     const NUM_VCPUS: u32 = 4;
@@ -834,6 +836,171 @@ mod tests {
         assert!(
             wait_for(|| group.triggered(3) == 2),
             "the new relay raised it"
+        );
+    }
+
+    /// Whether `fd` has something to read, without reading it.
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), feature = "kvm"))]
+    fn readable(fd: &EventFd) -> bool {
+        let mut pfd = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a valid pollfd for one descriptor that outlives the call.
+        let ret = unsafe { libc::poll(&mut pfd, 1, 0) };
+        assert!(ret >= 0, "poll: {}", io::Error::last_os_error());
+        ret == 1
+    }
+
+    /// Hands out real MSI groups and keeps the last one, so a test can watch its irqfds.
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), feature = "kvm"))]
+    struct RecordingInterruptManager {
+        inner: MsiInterruptManager,
+        group: Mutex<Option<Arc<dyn InterruptSourceGroup>>>,
+    }
+
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), feature = "kvm"))]
+    impl InterruptManager for RecordingInterruptManager {
+        type GroupConfig = MsiIrqGroupConfig;
+
+        fn create_group(
+            &self,
+            config: MsiIrqGroupConfig,
+        ) -> io::Result<Arc<dyn InterruptSourceGroup>> {
+            let group = self.inner.create_group(config)?;
+            *self.group.lock().unwrap() = Some(Arc::clone(&group));
+            Ok(group)
+        }
+    }
+
+    /// With a real KVM VM: a kick reaches KVM through the vector's irqfd once the guest has
+    /// enabled MSI-X and unmasked the vector. KVM consumes the irqfd's count as it delivers
+    /// the message, so the irqfd reads empty. Before that, and while the vector is masked or
+    /// MSI-X disabled, the kick leaves the vector pending. On aarch64 the vector's message
+    /// goes to the GICv3 ITS (`spec/07-aarch64-support.md` §4.7).
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), feature = "kvm"))]
+    #[test]
+    fn kicks_reach_kvm_once_the_guest_enables_the_vector() {
+        #[cfg(target_arch = "aarch64")]
+        use devices::gic::Gic;
+        use hypervisor::HypervisorVmConfig;
+        #[cfg(target_arch = "x86_64")]
+        use vm_allocator::GsiApic;
+        use vm_allocator::SystemAllocator;
+        use vm_memory::GuestAddress;
+
+        let Ok(hv) = hypervisor::new() else {
+            eprintln!("Skipping real KVM test because /dev/kvm is not accessible");
+            return;
+        };
+        let vm = hv
+            .create_vm(HypervisorVmConfig::default())
+            .expect("failed to create KVM VM");
+        // Vector 1's message: a fixed interrupt to vector 0x30 on APIC 0 on x86_64; on
+        // aarch64, event 1 written to the ITS's GITS_TRANSLATER, with the device ID that
+        // the routing takes from the device's BDF.
+        #[cfg(target_arch = "x86_64")]
+        let (msg_addr, msg_data) = {
+            vm.create_irq_chip().unwrap();
+            (0xFEE0_0000u64, 0x30u32)
+        };
+        #[cfg(target_arch = "aarch64")]
+        let (_vcpus, _gic, msg_addr, msg_data) = {
+            // KVM sets up the vGIC for the vCPUs that exist when it is created.
+            let vcpus: Vec<_> = (0..2).map(|i| vm.create_vcpu(i, None).unwrap()).collect();
+            let config = Gic::create_config(2, None).unwrap();
+            let gic = vm.create_vgic(&config).unwrap();
+            (vcpus, gic, config.msi_addr + 0x1_0040, 1u32)
+        };
+        let allocator = Arc::new(Mutex::new(
+            SystemAllocator::new(
+                GuestAddress(0x1000_0000),
+                0x1000_0000,
+                GuestAddress(0x2000_0000),
+                0x1000_0000,
+                #[cfg(target_arch = "x86_64")]
+                &[GsiApic::new(0, 24)],
+                #[cfg(target_arch = "aarch64")]
+                arch::IRQ_BASE,
+            )
+            .unwrap(),
+        ));
+        let manager = RecordingInterruptManager {
+            inner: MsiInterruptManager::new(allocator, Arc::clone(&vm)),
+            group: Mutex::new(None),
+        };
+
+        let cfg = PylonConfig::parse("park=vmm").unwrap();
+        let state = PylonVmmState::new(&cfg, 2, 2).unwrap();
+        let mut device = PylonKickDevice::create(
+            "kick".to_string(),
+            PciBdf::new(0, 0, 5, 0),
+            &state,
+            &manager,
+            None,
+        )
+        .unwrap();
+        device.configure_bars(None).unwrap();
+        let irqfd = manager
+            .group
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .notifier(1)
+            .unwrap()
+            .unwrap();
+        let kick = state.kick_eventfd(1).unwrap();
+        // Kicks vCPU 1 and waits for the relay to take the kick.
+        let kick_and_wait = || {
+            kick.write(1).unwrap();
+            assert!(wait_for(|| !readable(kick)), "the relay took the kick");
+        };
+
+        // Vector 1, unmasked, while MSI-X is off.
+        let entry = MSIX_TABLE_ENTRY_SIZE as u64;
+        device.write_bar(MSIX_BAR, entry, &(msg_addr as u32).to_le_bytes());
+        device.write_bar(
+            MSIX_BAR,
+            entry + 4,
+            &((msg_addr >> 32) as u32).to_le_bytes(),
+        );
+        device.write_bar(MSIX_BAR, entry + 8, &msg_data.to_le_bytes());
+        device.write_bar(MSIX_BAR, entry + 12, &0u32.to_le_bytes());
+
+        kick_and_wait();
+        assert_eq!(
+            pending(&mut device),
+            0b10,
+            "a kick before MSI-X is enabled waits"
+        );
+        assert!(!readable(&irqfd));
+
+        // Enabled: the kick goes to the irqfd, and KVM takes it from there.
+        set_msix_control(&mut device, 1 << 15);
+        kick_and_wait();
+        assert!(!readable(&irqfd), "KVM's irqfd took the kick");
+
+        // Masking the vector leaves the next kick pending, and unmasking it delivers it.
+        device.write_bar(MSIX_BAR, entry + 12, &1u32.to_le_bytes());
+        kick_and_wait();
+        assert_eq!(
+            pending(&mut device),
+            0b10,
+            "a kick to a masked vector waits"
+        );
+        device.write_bar(MSIX_BAR, entry + 12, &0u32.to_le_bytes());
+        assert_eq!(pending(&mut device), 0, "the unmask delivered it");
+        assert!(!readable(&irqfd), "KVM's irqfd took it");
+
+        // Disabling MSI-X takes the irqfd out of KVM: a kick is left pending.
+        set_msix_control(&mut device, 0);
+        kick_and_wait();
+        assert_eq!(
+            pending(&mut device),
+            0b10,
+            "a kick with MSI-X disabled waits"
         );
     }
 
