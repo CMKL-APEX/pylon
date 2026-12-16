@@ -3133,6 +3133,7 @@ mod tests {
             // `b .`, the branch to itself, at the start of one page of guest memory.
             let code_gpa = GuestAddress(0x4000_0000);
             let guest_mem = GuestMemory::from_ranges(&[(code_gpa, 0x1000)]).unwrap();
+            let guest_mem = guest_mem.memory();
             for (index, region) in guest_mem.iter().enumerate() {
                 // SAFETY: `region` is a valid GuestRegion backed by anonymous memory, which
                 // the vCPU thread keeps alive by owning `guest_mem`.
