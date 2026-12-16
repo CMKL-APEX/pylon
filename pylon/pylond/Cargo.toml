@@ -15,7 +15,7 @@ name = "pylon-bench"
 path = "src/bin/pylon_bench.rs"
 
 [dependencies]
-anyhow = { workspace = true }
+anyhow = "1.0.102"
 arc-swap = "1.7"
 clap = { workspace = true, features = [
   "color",

@@ -53,7 +53,7 @@ jobs:
           target: ${{ matrix.platform.target }}
           args: ${{ matrix.platform.args  }}
           strip: true
-          toolchain: "1.89.0"
+          toolchain: "1.96.0"
           # Tag and merge queue refs are unique, so no run could restore it.
           use-rust-cache: false
       - name: Copy Release Binaries
@@ -126,7 +126,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          toolchain: "1.89.0"
+          toolchain: "1.96.0"
       - name: Build pylond and scx_pylon
         run: cargo build --locked --release -p pylond -p scx-pylon
       - name: Copy Release Binaries
@@ -172,7 +172,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          toolchain: "1.89.0"
+          toolchain: "1.96.0"
       - name: Build pylon and pylond
         run: cargo build --release --locked --bin cloud-hypervisor --bin pylond
       - name: Collect assets
@@ -213,7 +213,8 @@ jobs:
         with:
           subject-path: dist/*
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           draft: true
+          fail_on_unmatched_files: true
           files: dist/*

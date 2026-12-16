@@ -6,7 +6,7 @@
 |---|---|
 | Architecture | x86_64 or aarch64. `pylond` and the VMM count time in host counter ticks: the TSC on x86_64, the virtual counter `CNTVCT_EL0` on aarch64. Between sweeps `pylond` waits with `TPAUSE` (a `PAUSE` fallback on CPUs without `WAITPKG`) on x86_64, and with `WFET` on aarch64 CPUs that have `FEAT_WFxT` (a spin hint otherwise). See [aarch64](#aarch64). The VMM side builds on every architecture Cloud Hypervisor supports. |
 | Hypervisor | KVM. Pylon hasn't been run on MSHV. |
-| Rust | The workspace's MSRV, 1.89.0, or newer. |
+| Rust | The workspace's MSRV, 1.96.0, or newer. |
 | Build packages | Cloud Hypervisor's usual ones, plus `clang` (with the BPF target), `llvm`, `libelf-dev`, `zlib1g-dev` and `pkg-config`, for `scx_pylon`. |
 | Kernel | Linux built with `CONFIG_SCHED_CLASS_EXT` (6.12 or later) to use `scx_pylon`. The default `--pylon park=kvm` needs it: without `scx_pylon`, `pylond` refuses such VMs. On other kernels, Pylon works with `park=vmm`, using the host's normal scheduler. |
 

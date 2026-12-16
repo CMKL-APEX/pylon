@@ -128,6 +128,13 @@ A small PCI device, created when `--pylon` is set:
   When `pylond` writes one, the irqfd route delivers the MSI. No new hypervisor
   plumbing is needed, and the same path works with MSHV's interrupt manager.
 
+  *Since the December 2026 upstream sync (#168):* upstream removed
+  `create_group_mut` and `set_notifier`, which nothing else used. The device
+  now creates an ordinary MSI-X group, and a relay thread (`pylon_kick`) waits
+  on the kick `EventFd`s and raises vector *i* when `pylond` writes vCPU *i*'s.
+  The `EventFd`s, the registration and the reboot behaviour below are
+  unchanged; a kick costs one wake-up of the relay thread on its way to KVM.
+
   *As implemented (S4):* the first design took the group's own notifiers and
   sent those instead. That would have made registration wait for the device,
   and a guest reboot, which creates a new device, would have left `pylond`
@@ -139,6 +146,11 @@ A small PCI device, created when `--pylon` is set:
   when the guest masks it. A kick then waits in the `EventFd`, and KVM delivers
   it when the guest unmasks the vector, as PCI's pending bit would. Disabling
   MSI-X, or setting the function mask, removes all of them.
+
+  *Since #168:* the relay checks the mask before it raises a vector, as virtio
+  devices do. While the vector or the function is masked, or MSI-X is
+  disabled, it sets the vector's pending bit, and `MsixConfig` delivers it when
+  the guest unmasks the vector.
 - **BAR0 (MMIO, 4 KiB):**
 
   | Offset | Name | Access | Semantics |

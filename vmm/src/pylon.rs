@@ -1822,7 +1822,7 @@ mod tests {
     use pylon_abi::VCPU_STATE_WAKING;
     use tempfile::TempDir;
     #[cfg(feature = "kvm")]
-    use vm_memory::{Address, GuestMemoryRegion};
+    use vm_memory::{Address, GuestAddressSpace, GuestMemoryRegion};
     use vmm_sys_util::signal::register_signal_handler;
 
     use super::*;
@@ -2982,6 +2982,7 @@ mod tests {
 
         let code_gpa = GuestAddress(0x1000);
         let guest_mem = GuestMemory::from_ranges(&[(code_gpa, 0x1000)]).unwrap();
+        let guest_mem = guest_mem.memory();
         for (index, region) in guest_mem.iter().enumerate() {
             // SAFETY: `region` is a valid GuestRegion backed by anonymous memory.
             unsafe {
@@ -3381,6 +3382,7 @@ mod tests {
 
         let code_gpa = GuestAddress(0x1000);
         let guest_mem = GuestMemory::from_ranges(&[(code_gpa, 0x2000)]).unwrap();
+        let guest_mem = guest_mem.memory();
         for (index, region) in guest_mem.iter().enumerate() {
             // SAFETY: `region` is a valid GuestRegion backed by anonymous memory.
             unsafe {

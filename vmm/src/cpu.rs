@@ -16,15 +16,14 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::mem::zeroed;
 use std::os::unix::thread::JoinHandleExt;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
-use std::{any, cmp, hint, io, panic, result, thread, time};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Barrier, Condvar, Mutex, OnceLock};
+use std::{cmp, hint, io, panic, result, thread, time};
 
 #[cfg(target_arch = "aarch64")]
 use acpi_tables::pptt::{CacheNodeBuilder, CacheType, PPTT, ProcessorNode};
 use acpi_tables::sdt::Sdt;
 use acpi_tables::{Aml, aml};
-use anyhow::anyhow;
 #[cfg(target_arch = "aarch64")]
 use arch::aarch64::cache::{CacheTopologyInfo, read_cache_topology};
 #[cfg(target_arch = "x86_64")]
@@ -65,19 +64,18 @@ use hypervisor::{CpuState, HypervisorCpuError, VmExit, VmOps};
 #[cfg(feature = "sev_snp")]
 use igvm::snp_defs;
 use libc::{c_void, siginfo_t};
-#[cfg(all(target_arch = "x86_64", feature = "guest_debug"))]
-use linux_loader::elf::Elf64_Nhdr;
 use log::{debug, error, info, warn};
 use seccompiler::{BpfProgram, SeccompAction, apply_filter};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracer::trace_scoped;
+use util::flatten_error_chain_to_string;
 use vm_device::BusDevice;
-#[cfg(all(target_arch = "x86_64", feature = "guest_debug"))]
-use vm_memory::ByteValued;
+use vm_memory::GuestAddress;
+#[cfg(all(target_arch = "aarch64", feature = "guest_debug"))]
+use vm_memory::GuestMemoryError;
 #[cfg(feature = "guest_debug")]
 use vm_memory::{Bytes, GuestAddressSpace};
-use vm_memory::{GuestAddress, GuestMemoryAtomic};
 use vm_migration::{
     Migratable, MigratableError, Pausable, Snapshot, SnapshotData, Snapshottable, Transportable,
     snapshot_from_id,
@@ -88,6 +86,8 @@ use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 #[cfg(target_arch = "x86_64")]
 use crate::acpi;
+#[cfg(all(target_arch = "x86_64", feature = "guest_debug"))]
+use crate::coredump::Elf64NoteHeader;
 #[cfg(all(target_arch = "x86_64", feature = "guest_debug"))]
 use crate::coredump::{
     COREDUMP_NAME_SIZE, CpuElf64Writable, CpuSegment, CpuState as DumpCpusState, DumpState,
@@ -132,7 +132,13 @@ const VCPU_SERIALIZE_MIN_CHUNKS_PER_THREAD: usize = 4;
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("Error creating vCPU")]
-    VcpuCreate(#[source] anyhow::Error),
+    VcpuCreate(#[source] hypervisor::HypervisorVmError),
+
+    #[error("Error restoring vCPU state")]
+    VcpuRestore(#[source] MigratableError),
+
+    #[error("Error loading CPU manager state from snapshot")]
+    LoadState(#[source] MigratableError),
 
     #[error("Error running vCPU")]
     VcpuRun(#[source] hypervisor::HypervisorCpuError),
@@ -183,8 +189,8 @@ pub enum Error {
     #[error("Error initialising GICR base address")]
     VcpuSetGicrBaseAddr(#[source] hypervisor::HypervisorCpuError),
 
-    #[error("Failed to join on vCPU threads: {0:?}")]
-    ThreadCleanup(Box<dyn any::Any + Send>),
+    #[error("Failed to join on vCPU threads")]
+    ThreadCleanup,
 
     #[error("Timeout when waiting for signal to be acknowledged")]
     SignalAcknowledgeTimeout,
@@ -205,7 +211,7 @@ pub enum Error {
     ApplySeccompFilter(#[source] seccompiler::Error),
 
     #[error("Error starting vCPU after restore")]
-    StartRestoreVcpu(#[source] anyhow::Error),
+    StartRestoreVcpu(#[source] Box<Error>),
 
     #[cfg(target_arch = "aarch64")]
     #[error("Error initializing PMU")]
@@ -217,7 +223,19 @@ pub enum Error {
 
     #[cfg(feature = "guest_debug")]
     #[error("Error translating virtual address")]
-    TranslateVirtualAddress(#[source] anyhow::Error),
+    TranslateVirtualAddress(#[source] hypervisor::HypervisorCpuError),
+
+    #[cfg(all(target_arch = "aarch64", feature = "guest_debug"))]
+    #[error("Unsupported physical address range {0}")]
+    UnsupportedPaRange(u64),
+
+    #[cfg(all(target_arch = "aarch64", feature = "guest_debug"))]
+    #[error("Error reading translation table descriptor at {address:#x}")]
+    ReadTranslationTable {
+        address: u64,
+        #[source]
+        source: GuestMemoryError,
+    },
 
     #[cfg(target_arch = "x86_64")]
     #[error("Error setting up AMX")]
@@ -235,7 +253,7 @@ pub enum Error {
 
     #[cfg(feature = "mshv")]
     #[error("Failed to set partition property")]
-    SetPartitionProperty(#[source] anyhow::Error),
+    SetPartitionProperty(#[source] mshv::mshv_ioctls::MshvError),
 
     #[error("Error enabling core scheduling")]
     CoreScheduling(#[source] io::Error),
@@ -250,6 +268,45 @@ pub enum Error {
     EventFdClone(#[source] io::Error),
 }
 pub type Result<T> = result::Result<T, Error>;
+
+#[derive(Debug, Error)]
+enum MigratableCpuError {
+    #[error("Could not get the state of vCPU {vcpu_id}")]
+    GetVcpuState {
+        vcpu_id: u32,
+        #[source]
+        source: HypervisorCpuError,
+    },
+
+    #[error("Could not get the state of vCPU {vcpu_id} from the snapshot")]
+    LoadVcpuState {
+        vcpu_id: u32,
+        #[source]
+        source: MigratableError,
+    },
+
+    #[cfg(target_arch = "aarch64")]
+    #[error("Could not finalize the state of vCPU {vcpu_id}")]
+    FinalizeVcpu {
+        vcpu_id: u32,
+        #[source]
+        source: Error,
+    },
+
+    #[error("Error signalling vCPUs")]
+    SignalVcpus(#[source] Error),
+
+    #[error("Could not set the state of vCPU {vcpu_id}")]
+    SetVcpuState {
+        vcpu_id: u32,
+        #[source]
+        source: HypervisorCpuError,
+    },
+
+    #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
+    #[error("Could not notify guest it has been paused")]
+    NotifyGuestClockPaused(#[source] HypervisorCpuError),
+}
 
 const PR_SCHED_CORE: libc::c_int = 62;
 const PR_SCHED_CORE_GET: libc::c_int = 0;
@@ -537,7 +594,7 @@ impl Vcpu {
                 #[cfg(target_arch = "x86_64")]
                 msr_config_update,
             )
-            .map_err(|e| Error::VcpuCreate(e.into()))?;
+            .map_err(Error::VcpuCreate)?;
         // Initially the cpuid per vCPU is the one supported by this VM.
         Ok(Vcpu {
             vcpu,
@@ -557,7 +614,7 @@ impl Vcpu {
     /// * `cpuid` - (x86_64) CpuId, wrapper over the `kvm_cpuid2` structure.
     pub fn configure(
         &mut self,
-        boot_setup: Option<(EntryPoint, &GuestMemoryAtomic<GuestMemory>)>,
+        boot_setup: Option<(EntryPoint, &GuestMemory)>,
         #[cfg(target_arch = "aarch64")] nested: bool,
         #[cfg(target_arch = "x86_64")] cpuid: Vec<CpuIdEntry>,
         #[cfg(target_arch = "x86_64")] kvm_hyperv: bool,
@@ -582,10 +639,11 @@ impl Vcpu {
             // (currently KVM-specific; MSHV handles this through its own import path).
             // igvm_enabled is kept as an explicit flag rather than derived from sev_snp
             // state because IGVM could theoretically be used independently of SEV-SNP.
-            cfg_if::cfg_if! {
-                if #[cfg(feature = "igvm")] {
+            cfg_select! {
+                feature = "igvm" => {
                     let setup_registers = !igvm_enabled;
-                } else {
+                }
+                _ => {
                     let setup_registers = true;
                 }
             }
@@ -725,7 +783,11 @@ impl Snapshottable for Vcpu {
         let mut saved_state = self
             .vcpu
             .state()
-            .map_err(|e| MigratableError::Snapshot(anyhow!("Could not get vCPU state {e:?}")))?;
+            .map_err(|source| MigratableCpuError::GetVcpuState {
+                vcpu_id: self.id,
+                source,
+            })
+            .map_err(|e| MigratableError::Snapshot(e.into()))?;
         pylon::save_parked_vcpu_as_runnable(self.id, &mut saved_state);
 
         Ok(Snapshot::from_data(SnapshotData::new_from_state(
@@ -736,18 +798,29 @@ impl Snapshottable for Vcpu {
 
 impl Vcpu {
     fn restore(&self, snapshot: &Snapshot) -> result::Result<(), MigratableError> {
-        let state: CpuState = snapshot.to_state().map_err(|e| {
-            MigratableError::Restore(anyhow!("Could not get vCPU state from snapshot {e:?}"))
-        })?;
+        let state: CpuState = snapshot
+            .to_state()
+            .map_err(|source| MigratableCpuError::LoadVcpuState {
+                vcpu_id: self.id,
+                source,
+            })
+            .map_err(|e| MigratableError::Restore(e.into()))?;
 
         #[cfg(target_arch = "aarch64")]
-        self.finalize(state.pre_finalize_regs()).map_err(|e| {
-            MigratableError::Restore(anyhow!("Could not finalize vCPU state: {e:?}"))
-        })?;
+        self.finalize(state.pre_finalize_regs())
+            .map_err(|source| MigratableCpuError::FinalizeVcpu {
+                vcpu_id: self.id,
+                source,
+            })
+            .map_err(|e| MigratableError::Restore(e.into()))?;
 
         self.vcpu
             .set_state(&state)
-            .map_err(|e| MigratableError::Restore(anyhow!("Could not set the vCPU state {e:?}")))
+            .map_err(|source| MigratableCpuError::SetVcpuState {
+                vcpu_id: self.id,
+                source,
+            })
+            .map_err(|e| MigratableError::Restore(e.into()))
     }
 }
 
@@ -817,45 +890,56 @@ pub struct CpuManager {
     hypervisor: Arc<dyn hypervisor::Hypervisor>,
     #[cfg(feature = "sev_snp")]
     sev_snp_enabled: bool,
-    // State of the core scheduling group leader election (VM mode).
-    core_scheduling_group_leader: Arc<AtomicI32>,
+    // TID of the core scheduling group leader or error from vCPU0
+    core_scheduling_group_leader: Arc<OnceLock<result::Result<i32, ()>>>,
     #[cfg(feature = "igvm")]
     igvm_enabled: bool,
-}
-
-/// State of the core scheduling group leader election for VM-wide cookie
-/// sharing.
-///
-/// The value will be in an `AtomicI32`. Positive values represent a leader
-/// TID (cookie ready).
-#[repr(i32)]
-enum CoreSchedulingLeader {
-    /// No leader elected yet.
-    Initial = 0,
-    /// A leader has been elected and is creating the cookie.
-    Elected = -1,
-    /// The leader failed to create the cookie.
-    Error = -2,
-}
-
-impl TryFrom<i32> for CoreSchedulingLeader {
-    type Error = ();
-    /// Convert from the raw `i32` (from the `AtomicI32`) value.
-    /// Quirky: Returns `Ok(state)` for known sentinel values, or `Err(())` for
-    /// a positive TID (cookie ready).
-    fn try_from(value: i32) -> result::Result<Self, ()> {
-        match value {
-            0 => Ok(Self::Initial),
-            -1 => Ok(Self::Elected),
-            -2 => Ok(Self::Error),
-            _ => Err(()),
-        }
-    }
 }
 
 #[derive(Serialize, Deserialize)]
 struct CpuManagerState {
     active_vcpus: Vec<bool>,
+}
+
+/// A flag the vCPU thread sets to acknowledge a request of the CPU Manager.
+///
+/// Waiting on it blocks on a condition variable, so the CPU Manager wakes up
+/// as soon as the vCPU thread changes the flag instead of polling with sleeps.
+#[derive(Default)]
+struct VcpuAck {
+    value: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl VcpuAck {
+    fn get(&self) -> bool {
+        *self.value.lock().unwrap()
+    }
+
+    fn set(&self, value: bool) {
+        *self.value.lock().unwrap() = value;
+        self.changed.notify_all();
+    }
+
+    /// Waits until the flag equals `value`.
+    fn wait(&self, value: bool) {
+        let guard = self.value.lock().unwrap();
+        let _guard = self
+            .changed
+            .wait_while(guard, |current| *current != value)
+            .unwrap();
+    }
+
+    /// Waits until the flag equals `value` or `timeout` elapsed. Returns
+    /// whether the flag equals `value`.
+    fn wait_timeout(&self, value: bool, timeout: time::Duration) -> bool {
+        let guard = self.value.lock().unwrap();
+        let (_guard, result) = self
+            .changed
+            .wait_timeout_while(guard, timeout, |current| *current != value)
+            .unwrap();
+        !result.timed_out()
+    }
 }
 
 /// Management structure for a vCPU (thread).
@@ -869,9 +953,9 @@ struct VcpuState {
     /// Instructs the thread to exit the run-vCPU loop.
     kill: Arc<AtomicBool>,
     /// Used to ACK interruption from the run vCPU loop to the CPU Manager.
-    vcpu_run_interrupted: Arc<AtomicBool>,
+    vcpu_run_interrupted: Arc<VcpuAck>,
     /// Used to ACK state changes from the run vCPU loop to the CPU Manager.
-    paused: Arc<AtomicBool>,
+    paused: Arc<VcpuAck>,
 }
 
 impl VcpuState {
@@ -905,29 +989,27 @@ impl VcpuState {
     /// This is the counterpart of [`Self::signal_thread`].
     fn wait_until_signal_acknowledged(&self) -> Result<()> {
         if let Some(_handle) = self.handle.as_ref() {
-            let mut count = 0;
-            loop {
-                if self.vcpu_run_interrupted.load(Ordering::SeqCst) {
+            for attempt in 1..=100 {
+                if self
+                    .vcpu_run_interrupted
+                    .wait_timeout(true, time::Duration::from_millis(10))
+                {
                     return Ok(());
                 }
-                // This is more effective than thread::yield_now() at
-                // avoiding a priority inversion with the vCPU thread
-                thread::sleep(time::Duration::from_millis(1));
-                count += 1;
-                if count >= 1000 {
-                    return Err(Error::SignalAcknowledgeTimeout);
-                } else if count % 10 == 0 {
-                    warn!("vCPU thread did not respond in {count}ms to signal - retrying");
+                if attempt < 100 {
+                    let ms = attempt * 10;
+                    warn!("vCPU thread did not respond in {ms}ms to signal - retrying");
                     self.signal_thread();
                 }
             }
+            return Err(Error::SignalAcknowledgeTimeout);
         }
         Ok(())
     }
 
     fn join_thread(&mut self) -> Result<()> {
         if let Some(handle) = self.handle.take() {
-            handle.join().map_err(Error::ThreadCleanup)?;
+            handle.join().map_err(|_| Error::ThreadCleanup)?;
         }
 
         Ok(())
@@ -996,14 +1078,11 @@ impl CpuManager {
         .into_iter()
         .collect();
 
-        let affinity = if let Some(cpu_affinity) = config.affinity.as_ref() {
-            cpu_affinity
-                .iter()
-                .map(|a| (a.vcpu, a.host_cpus.clone()))
-                .collect()
-        } else {
-            BTreeMap::new()
-        };
+        let affinity = config
+            .affinity
+            .iter()
+            .map(|a| (a.vcpu, a.host_cpus.clone()))
+            .collect();
 
         let dynamic = true;
 
@@ -1070,9 +1149,7 @@ impl CpuManager {
             hypervisor,
             #[cfg(feature = "sev_snp")]
             sev_snp_enabled,
-            core_scheduling_group_leader: Arc::new(AtomicI32::new(
-                CoreSchedulingLeader::Initial as i32,
-            )),
+            core_scheduling_group_leader: Arc::new(OnceLock::new()),
             #[cfg(feature = "igvm")]
             igvm_enabled,
         })))
@@ -1113,12 +1190,10 @@ impl CpuManager {
     pub fn configure_vcpu(
         &self,
         vcpu: &mut Vcpu,
-        boot_setup: Option<(EntryPoint, &GuestMemoryAtomic<GuestMemory>)>,
+        boot_setup: Option<(EntryPoint, &GuestMemory)>,
     ) -> Result<()> {
         #[cfg(all(feature = "sev_snp", feature = "mshv"))]
-        if self.sev_snp_enabled
-            && self.hypervisor.hypervisor_type() == hypervisor::HypervisorType::Mshv
-        {
+        if self.sev_snp_enabled && self.hypervisor_type() == hypervisor::HypervisorType::Mshv {
             if let Some((kernel_entry_point, _)) = boot_setup {
                 vcpu.set_sev_control_register(kernel_entry_point.entry_addr.0 / HV_PAGE_SIZE)?;
             }
@@ -1217,7 +1292,7 @@ impl CpuManager {
                 VCPU_SERIALIZE_MAX_THREADS,
                 VCPU_SERIALIZE_MIN_CHUNKS_PER_THREAD,
             )
-            .map_err(|e| Error::VcpuCreate(e.into()))?;
+            .map_err(Error::VcpuRestore)?;
         }
 
         #[cfg(target_arch = "x86_64")]
@@ -1290,7 +1365,7 @@ impl CpuManager {
             .map_err(Error::EventFdClone)?;
 
         #[cfg(feature = "kvm")]
-        let hypervisor_type = self.hypervisor.hypervisor_type();
+        let hypervisor_type = self.hypervisor_type();
         #[cfg(feature = "guest_debug")]
         let vm_debug_evt = self.vm_debug_evt.try_clone().map_err(Error::EventFdClone)?;
         let panic_exit_evt = self.exit_evt.try_clone().map_err(Error::EventFdClone)?;
@@ -1355,43 +1430,25 @@ impl CpuManager {
                                 core_scheduling_create()?;
                             }
                             CoreScheduling::Vm => {
-                                // First vCPU creates a cookie; all others share from it.
-                                // SAFETY: gettid() is always safe to call.
-                                let my_tid = unsafe { libc::gettid() };
-                                if core_scheduling_group_leader
-                                    .compare_exchange(
-                                        CoreSchedulingLeader::Initial as i32,
-                                        CoreSchedulingLeader::Elected as i32,
-                                        Ordering::AcqRel,
-                                        Ordering::Acquire,
-                                    )
-                                    .is_ok()
-                                {
-                                    // We are the group leader — create the cookie
-                                    if let Err(e) = core_scheduling_create() {
-                                        // This will force the loop in the other threads to break out
-                                        core_scheduling_group_leader.store(
-                                            CoreSchedulingLeader::Error as i32,
-                                            Ordering::Release,
-                                        );
-                                        return Err(e);
-                                    }
+                                // vCPU 0 creates a cookie and all others share it.
+                                // vCPU 0 cannot be removed, so it is still there to
+                                // share from when more vCPUs are hotplugged.
+                                if vcpu_id == 0 {
+                                    // On failure, the leader is marked failed below.
+                                    core_scheduling_create()?;
                                     // Signal that the cookie is ready by storing real TID
-                                    core_scheduling_group_leader.store(my_tid, Ordering::Release);
+                                    // SAFETY: gettid() is always safe to call.
+                                    let _ = core_scheduling_group_leader
+                                        .set(Ok(unsafe { libc::gettid() }));
                                 } else {
                                     // Wait for the leader to finish creating the cookie
                                     let leader_tid = loop {
-                                        let v =
-                                            core_scheduling_group_leader.load(Ordering::Acquire);
-                                        match CoreSchedulingLeader::try_from(v) {
+                                        match core_scheduling_group_leader.get() {
+                                            None => hint::spin_loop(),
                                             // The leader records its error; this
                                             // thread stops after the barrier.
-                                            Ok(CoreSchedulingLeader::Error) => return Ok(()),
-                                            Ok(
-                                                CoreSchedulingLeader::Initial
-                                                | CoreSchedulingLeader::Elected,
-                                            ) => hint::spin_loop(),
-                                            Err(()) => break v,
+                                            Some(Err(())) => return Ok(()),
+                                            Some(Ok(tid)) => break *tid,
                                         }
                                     };
                                     core_scheduling_share_from(leader_tid)?;
@@ -1416,7 +1473,15 @@ impl CpuManager {
                         Ok(())
                     };
                     if let Err(e) = setup() {
-                        error!("Failed to start vCPU {vcpu_id}: {e:?}");
+                        error!(
+                            "Failed to start vCPU {vcpu_id}: {}",
+                            flatten_error_chain_to_string(&e)
+                        );
+                        // If vCPU 0 failed before it shared its cookie, the
+                        // others would wait for it forever: mark it failed.
+                        if core_scheduling == CoreScheduling::Vm && vcpu_id == 0 {
+                            let _ = core_scheduling_group_leader.set(Err(()));
+                        }
                         vcpu_start_error.lock().unwrap().get_or_insert(e);
                     }
 
@@ -1453,7 +1518,7 @@ impl CpuManager {
                                 || vcpus_kill_signalled.load(Ordering::SeqCst)
                                 || vcpu_kill.load(Ordering::SeqCst)
                                 || (vcpus_kick_signalled.load(Ordering::SeqCst)
-                                    && !vcpu_run_interrupted.load(Ordering::SeqCst))
+                                    && !vcpu_run_interrupted.get())
                         };
                         loop {
                             // If we are being told to pause, we park the thread
@@ -1495,18 +1560,17 @@ impl CpuManager {
                                     lock.vcpu.set_immediate_exit(false);
                                 }
 
-                                vcpu_run_interrupted.store(true, Ordering::SeqCst);
-
-                                vcpu_paused.store(true, Ordering::SeqCst);
+                                vcpu_paused.set(true);
+                                vcpu_run_interrupted.set(true);
                                 while vcpus_pause_signalled.load(Ordering::SeqCst) {
                                     thread::park();
                                 }
-                                vcpu_paused.store(false, Ordering::SeqCst);
-                                vcpu_run_interrupted.store(false, Ordering::SeqCst);
+                                vcpu_run_interrupted.set(false);
+                                vcpu_paused.set(false);
                             }
 
                             if vcpus_kick_signalled.load(Ordering::SeqCst) {
-                                vcpu_run_interrupted.store(true, Ordering::SeqCst);
+                                vcpu_run_interrupted.set(true);
                                 #[cfg(target_arch = "x86_64")]
                                 match vcpu.lock().as_ref().unwrap().vcpu.nmi() {
                                     Ok(()) => {}
@@ -1521,7 +1585,7 @@ impl CpuManager {
                             if vcpus_kill_signalled.load(Ordering::SeqCst)
                                 || vcpu_kill.load(Ordering::SeqCst)
                             {
-                                vcpu_run_interrupted.store(true, Ordering::SeqCst);
+                                vcpu_run_interrupted.set(true);
                                 break;
                             }
 
@@ -1567,21 +1631,24 @@ impl CpuManager {
                                     VmExit::Hyperv => {}
                                     VmExit::Reset => {
                                         info!("VmExit::Reset");
-                                        vcpu_run_interrupted.store(true, Ordering::SeqCst);
+                                        vcpu_run_interrupted.set(true);
                                         reset_evt.write(1).unwrap();
                                         break;
                                     }
                                     VmExit::Shutdown => {
                                         info!("VmExit::Shutdown");
-                                        vcpu_run_interrupted.store(true, Ordering::SeqCst);
+                                        vcpu_run_interrupted.set(true);
                                         guest_exit_evt.write(1).unwrap();
                                         break;
                                     }
                                 },
 
                                 Err(e) => {
-                                    error!("VCPU generated error: {:?}", Error::VcpuRun(e));
-                                    vcpu_run_interrupted.store(true, Ordering::SeqCst);
+                                    error!(
+                                        "VCPU generated error: {}",
+                                        flatten_error_chain_to_string(&Error::VcpuRun(e))
+                                    );
+                                    vcpu_run_interrupted.set(true);
                                     exit_evt.write(1).unwrap();
                                     break;
                                 }
@@ -1603,13 +1670,13 @@ impl CpuManager {
                             if vcpus_kill_signalled.load(Ordering::SeqCst)
                                 || vcpu_kill.load(Ordering::SeqCst)
                             {
-                                vcpu_run_interrupted.store(true, Ordering::SeqCst);
+                                vcpu_run_interrupted.set(true);
                                 break;
                             }
                         }
                     })
                     .or_else(|_| {
-                        panic_vcpu_run_interrupted.store(true, Ordering::SeqCst);
+                        panic_vcpu_run_interrupted.set(true);
                         error!("vCPU thread panicked");
                         panic_exit_evt.write(1)
                     })
@@ -1659,7 +1726,7 @@ impl CpuManager {
                 get_seccomp_filter(
                     &self.seccomp_action,
                     Thread::Vcpu,
-                    Some(self.hypervisor.hypervisor_type()),
+                    Some(self.hypervisor_type()),
                 )
                 .map_err(Error::CreateSeccompFilter)?,
             );
@@ -1688,7 +1755,7 @@ impl CpuManager {
             for state in &mut vcpu_states[present_vcpus as usize..desired_vcpus as usize] {
                 state.inserting = false;
                 if let Some(handle) = state.handle.take() {
-                    handle.join().map_err(Error::ThreadCleanup)?;
+                    handle.join().map_err(|_| Error::ThreadCleanup)?;
                 }
             }
             return Err(vcpu_start_error.lock().unwrap().take().unwrap());
@@ -1729,19 +1796,18 @@ impl CpuManager {
             .filter(|snapshot| snapshot.snapshot_data.is_some())
             .map(Snapshot::to_state)
             .transpose()
-            .map_err(|e| Error::VcpuCreate(e.into()))?;
+            .map_err(Error::LoadState)?;
         let num_vcpus = self
             .state
             .as_ref()
             .map_or(self.boot_vcpus(), |state| state.active_vcpus.len() as u32);
         #[cfg(all(feature = "kvm", feature = "sev_snp"))]
-        let num_vcpus =
-            if self.sev_snp_enabled && self.hypervisor.hypervisor_type() == HypervisorType::Kvm {
-                // Create all SEV-SNP vCPUs before SNP_LAUNCH_FINISH.
-                self.max_vcpus()
-            } else {
-                num_vcpus
-            };
+        let num_vcpus = if self.sev_snp_enabled && self.hypervisor_type() == HypervisorType::Kvm {
+            // Create all SEV-SNP vCPUs before SNP_LAUNCH_FINISH.
+            self.max_vcpus()
+        } else {
+            num_vcpus
+        };
 
         self.create_vcpus(num_vcpus, snapshot)
     }
@@ -1811,7 +1877,7 @@ impl CpuManager {
                 {
                     vcpu_state.inserting = false;
                     if let Some(handle) = vcpu_state.handle.take() {
-                        handle.join().map_err(Error::ThreadCleanup)?;
+                        handle.join().map_err(|_| Error::ThreadCleanup)?;
                     }
                 }
                 return Err(vcpu_start_error.lock().unwrap().take().unwrap());
@@ -1820,9 +1886,7 @@ impl CpuManager {
         }
 
         self.activate_vcpus(self.vcpus.len() as u32, false, Some(true))
-            .map_err(|e| {
-                Error::StartRestoreVcpu(anyhow!("Failed to start restored vCPUs: {e:#?}"))
-            })?;
+            .map_err(|e| Error::StartRestoreVcpu(Box::new(e)))?;
 
         Ok(())
     }
@@ -2375,18 +2439,13 @@ impl CpuManager {
     }
 
     #[cfg(all(target_arch = "x86_64", feature = "guest_debug"))]
-    fn translate_gva(
-        &self,
-        _guest_memory: &GuestMemoryAtomic<GuestMemory>,
-        cpu_id: u8,
-        gva: u64,
-    ) -> Result<u64> {
+    fn translate_gva(&self, _guest_memory: &GuestMemory, cpu_id: u8, gva: u64) -> Result<u64> {
         let (gpa, _) = self.vcpus[usize::from(cpu_id)]
             .lock()
             .unwrap()
             .vcpu
             .translate_gva(gva, /* flags: unused */ 0)
-            .map_err(|e| Error::TranslateVirtualAddress(e.into()))?;
+            .map_err(Error::TranslateVirtualAddress)?;
         Ok(gpa)
     }
 
@@ -2405,24 +2464,19 @@ impl CpuManager {
     /// - FEAT_LVA
     /// - FEAT_LPA2
     #[cfg(all(target_arch = "aarch64", feature = "guest_debug"))]
-    fn translate_gva(
-        &self,
-        guest_memory: &GuestMemoryAtomic<GuestMemory>,
-        cpu_id: u8,
-        gva: u64,
-    ) -> Result<u64> {
+    fn translate_gva(&self, guest_memory: &GuestMemory, cpu_id: u8, gva: u64) -> Result<u64> {
         let (tcr_el1, ttbr1_el1, id_aa64mmfr0_el1): (u64, u64, u64) = {
             let vcpu = self.vcpus[usize::from(cpu_id)].lock().unwrap();
             (
                 vcpu.vcpu
                     .get_sys_reg(TCR_EL1)
-                    .map_err(|e| Error::TranslateVirtualAddress(e.into()))?,
+                    .map_err(Error::TranslateVirtualAddress)?,
                 vcpu.vcpu
                     .get_sys_reg(TTBR1_EL1)
-                    .map_err(|e| Error::TranslateVirtualAddress(e.into()))?,
+                    .map_err(Error::TranslateVirtualAddress)?,
                 vcpu.vcpu
                     .get_sys_reg(ID_AA64MMFR0_EL1)
-                    .map_err(|e| Error::TranslateVirtualAddress(e.into()))?,
+                    .map_err(Error::TranslateVirtualAddress)?,
             )
         };
 
@@ -2473,9 +2527,7 @@ impl CpuManager {
             5 => 48,
             6 => 52,
             _ => {
-                return Err(Error::TranslateVirtualAddress(anyhow!(format!(
-                    "PA range not supported {pa_range}"
-                ))));
+                return Err(Error::UnsupportedPaRange(pa_range));
             }
         };
 
@@ -2510,7 +2562,10 @@ impl CpuManager {
             guest_memory
                 .memory()
                 .read(&mut buf, GuestAddress(descaddr))
-                .map_err(|e| Error::TranslateVirtualAddress(e.into()))?;
+                .map_err(|source| Error::ReadTranslationTable {
+                    address: descaddr,
+                    source,
+                })?;
             let descriptor = u64::from_le_bytes(buf);
 
             descaddr = descriptor & descaddrmask;
@@ -2588,7 +2643,6 @@ impl CpuManager {
         self.sev_snp_enabled
     }
 
-    #[cfg(feature = "igvm")]
     pub(crate) fn hypervisor_type(&self) -> hypervisor::HypervisorType {
         self.hypervisor.hypervisor_type()
     }
@@ -2954,17 +3008,15 @@ impl Pausable for CpuManager {
         self.vcpus_pause_signalled.store(true, Ordering::SeqCst);
 
         self.signal_vcpus()
-            .map_err(|e| MigratableError::Pause(anyhow!("Error signalling vCPUs: {e}")))?;
+            .map_err(MigratableCpuError::SignalVcpus)
+            .map_err(|e| MigratableError::Pause(e.into()))?;
 
         // The vCPU thread will change its paused state before parking, wait here for each
         // activated vCPU change their state to ensure they have parked.
         for state in self.vcpu_states.lock().unwrap().iter() {
             if state.active() {
                 // wait for vCPU to update state
-                while !state.paused.load(Ordering::SeqCst) {
-                    // To avoid a priority inversion with the vCPU thread
-                    thread::sleep(time::Duration::from_millis(1));
-                }
+                state.paused.wait(true);
             }
         }
 
@@ -2980,9 +3032,10 @@ impl Pausable for CpuManager {
         #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
         for vcpu in self.vcpus.iter() {
             let vcpu = vcpu.lock().unwrap();
-            vcpu.vcpu.notify_guest_clock_paused().map_err(|e| {
-                MigratableError::Resume(anyhow!("Could not notify guest it has been paused {e:?}"))
-            })?;
+            vcpu.vcpu
+                .notify_guest_clock_paused()
+                .map_err(MigratableCpuError::NotifyGuestClockPaused)
+                .map_err(|e| MigratableError::Resume(e.into()))?;
         }
 
         // Ensure that vCPUs keep running after being unpark() in
@@ -3002,10 +3055,7 @@ impl Pausable for CpuManager {
         {
             for state in vcpu_states.iter() {
                 // wait for vCPU to update state
-                while state.paused.load(Ordering::SeqCst) {
-                    // To avoid a priority inversion with the vCPU thread
-                    thread::sleep(time::Duration::from_millis(1));
-                }
+                state.paused.wait(false);
             }
         }
         Ok(())
@@ -3210,7 +3260,7 @@ impl Debuggable for CpuManager {
 
     fn read_mem(
         &self,
-        guest_memory: &GuestMemoryAtomic<GuestMemory>,
+        guest_memory: &GuestMemory,
         cpu_id: usize,
         vaddr: GuestAddress,
         len: usize,
@@ -3241,7 +3291,7 @@ impl Debuggable for CpuManager {
 
     fn write_mem(
         &self,
-        guest_memory: &GuestMemoryAtomic<GuestMemory>,
+        guest_memory: &GuestMemory,
         cpu_id: usize,
         vaddr: &GuestAddress,
         data: &[u8],
@@ -3294,22 +3344,22 @@ impl CpuElf64Writable for CpuManager {
             let descsz = size_of::<X86_64ElfPrStatus>();
             let vcpu_id = vcpu.lock().unwrap().id;
 
-            let note = Elf64_Nhdr {
+            let note = Elf64NoteHeader {
                 n_namesz: COREDUMP_NAME_SIZE,
                 n_descsz: descsz as u32,
                 n_type: NT_PRSTATUS,
             };
 
-            let bytes: &[u8] = note.as_slice();
+            let bytes: &[u8] = note.as_bytes();
             buf.splice(0.., bytes.to_vec());
-            pos += round_up!(size_of::<Elf64_Nhdr>(), 4);
+            pos += round_up!(size_of::<Elf64NoteHeader>(), 4);
             buf.resize(pos + 4, 0);
             buf.splice(pos.., "CORE".to_string().into_bytes());
 
             pos += round_up!(COREDUMP_NAME_SIZE as usize, 4);
             buf.resize(pos + 32 + 4, 0);
             let pid = vcpu_id as u64;
-            let bytes: &[u8] = pid.as_slice();
+            let bytes: &[u8] = pid.as_bytes();
             buf.splice(pos + 32.., bytes.to_vec()); /* pr_pid */
 
             pos += descsz - size_of::<X86_64UserRegs>() - size_of::<u64>();
@@ -3320,7 +3370,7 @@ impl CpuElf64Writable for CpuManager {
                 .unwrap()
                 .vcpu
                 .get_regs()
-                .map_err(|_e| GuestDebuggableError::Coredump(anyhow!("get regs failed")))?;
+                .map_err(|e| GuestDebuggableError::GetRegs { vcpu_id, source: e })?;
 
             let regs1 = [
                 gregs.get_r15(),
@@ -3348,7 +3398,7 @@ impl CpuElf64Writable for CpuManager {
                 .unwrap()
                 .vcpu
                 .get_sregs()
-                .map_err(|_e| GuestDebuggableError::Coredump(anyhow!("get sregs failed")))?;
+                .map_err(|e| GuestDebuggableError::GetSregs { vcpu_id, source: e })?;
 
             debug!(
                 "rip 0x{:x} rsp 0x{:x} gs 0x{:x} cs 0x{:x} ss 0x{:x} ds 0x{:x}",
@@ -3377,7 +3427,7 @@ impl CpuElf64Writable for CpuManager {
             };
 
             // let bytes: &[u8] = unsafe { any_as_u8_slice(&regs) };
-            let bytes: &[u8] = regs.as_slice();
+            let bytes: &[u8] = regs.as_bytes();
             buf.resize(note_size as usize, 0);
             buf.splice(pos.., bytes.to_vec());
             buf.resize(note_size as usize, 0);
@@ -3402,15 +3452,15 @@ impl CpuElf64Writable for CpuManager {
             let descsz = size_of::<DumpCpusState>();
             let vcpu_id = vcpu.lock().unwrap().id;
 
-            let note = Elf64_Nhdr {
+            let note = Elf64NoteHeader {
                 n_namesz: COREDUMP_NAME_SIZE,
                 n_descsz: descsz as u32,
                 n_type: 0,
             };
 
-            let bytes: &[u8] = note.as_slice();
+            let bytes: &[u8] = note.as_bytes();
             buf.splice(0.., bytes.to_vec());
-            pos += round_up!(size_of::<Elf64_Nhdr>(), 4);
+            pos += round_up!(size_of::<Elf64NoteHeader>(), 4);
 
             buf.resize(pos + 4, 0);
             buf.splice(pos.., "QEMU".to_string().into_bytes());
@@ -3422,7 +3472,7 @@ impl CpuElf64Writable for CpuManager {
                 .unwrap()
                 .vcpu
                 .get_regs()
-                .map_err(|_e| GuestDebuggableError::Coredump(anyhow!("get regs failed")))?;
+                .map_err(|e| GuestDebuggableError::GetRegs { vcpu_id, source: e })?;
 
             let regs1 = [
                 gregs.get_rax(),
@@ -3451,7 +3501,7 @@ impl CpuElf64Writable for CpuManager {
                 .unwrap()
                 .vcpu
                 .get_sregs()
-                .map_err(|_e| GuestDebuggableError::Coredump(anyhow!("get sregs failed")))?;
+                .map_err(|e| GuestDebuggableError::GetSregs { vcpu_id, source: e })?;
 
             let mut msrs = vec![MsrEntry {
                 index: msr_index::MSR_KERNEL_GS_BASE,
@@ -3463,7 +3513,7 @@ impl CpuElf64Writable for CpuManager {
                 .unwrap()
                 .vcpu
                 .get_msrs(&mut msrs)
-                .map_err(|_e| GuestDebuggableError::Coredump(anyhow!("get msr failed")))?;
+                .map_err(|e| GuestDebuggableError::GetMsrs { vcpu_id, source: e })?;
             let kernel_gs_base = msrs[0].data;
 
             let cs = CpuSegment::new(sregs.cs);
@@ -3498,7 +3548,7 @@ impl CpuElf64Writable for CpuManager {
                 kernel_gs_base,
             };
 
-            let bytes: &[u8] = regs.as_slice();
+            let bytes: &[u8] = regs.as_bytes();
             buf.resize(note_size as usize, 0);
             buf.splice(pos.., bytes.to_vec());
             buf.resize(note_size as usize, 0);
@@ -3655,7 +3705,7 @@ impl BusDevice for AcpiCpuHotplugController {
                 }
             }
             _ => {
-                debug!("Unexpected offset for accessing CPU manager device: {offset:#}");
+                debug!("Unexpected offset for accessing CPU manager device: {offset:#x}");
             }
         }
     }
@@ -3670,7 +3720,7 @@ impl BusDevice for AcpiCpuHotplugController {
                     );
                     return None;
                 }
-                self.selected_cpu = u32::from_le_bytes(data.try_into().unwrap());
+                self.selected_cpu = u32::from_le_bytes(*data.as_array().unwrap());
             }
             Self::CPU_STATUS_OFFSET => {
                 if data.len() != 1 {
@@ -3699,7 +3749,10 @@ impl BusDevice for AcpiCpuHotplugController {
                             warn!("Ignoring guest request to eject the boot vCPU (CPU 0)");
                         } else if state.pending_removal.load(Ordering::SeqCst) {
                             if let Err(e) = Self::remove_vcpu(self.selected_cpu, state) {
-                                error!("Error removing vCPU: {e:?}");
+                                error!(
+                                    "Error removing vCPU: {}",
+                                    flatten_error_chain_to_string(&e)
+                                );
                             }
                         } else {
                             warn!(
@@ -3714,7 +3767,7 @@ impl BusDevice for AcpiCpuHotplugController {
                 }
             }
             _ => {
-                debug!("Unexpected offset for accessing CPU manager device: {offset:#}");
+                debug!("Unexpected offset for accessing CPU manager device: {offset:#x}");
             }
         }
         None
@@ -3725,8 +3778,8 @@ impl BusDevice for AcpiCpuHotplugController {
 #[cfg(test)]
 mod tests {
     use std::convert::Infallible;
+    use std::{assert_matches, io};
 
-    use anyhow::anyhow;
     use arch::layout;
     use arch::layout::{BOOT_STACK_POINTER, ZERO_PAGE_START};
     use arch::x86_64::interrupts::*;
@@ -3915,13 +3968,15 @@ mod tests {
         let result = parallel_map(
             &items,
             |&i| match i % 30 {
-                29 => Err(MigratableError::Snapshot(anyhow!("{i}"))),
+                29 => Err(MigratableError::Snapshot(
+                    io::Error::other(i.to_string()).into(),
+                )),
                 _ => Ok(i),
             },
             10,
             7,
         );
-        assert!(matches!(result, Err(MigratableError::Snapshot(e)) if e.to_string() == "29"));
+        assert_matches!(result, Err(MigratableError::Snapshot(e)) if e.to_string() == "29");
         assert!(
             parallel_map::<_, _, Infallible>(&[], |&i: &u32| Ok(i), 10, 7)
                 .unwrap()
@@ -4070,6 +4125,7 @@ mod tests {
 #[cfg(target_arch = "aarch64")]
 #[cfg(test)]
 mod tests {
+    use std::error::Error as StdError;
     #[cfg(feature = "kvm")]
     use std::mem::offset_of;
     use std::sync::Arc;
@@ -4165,11 +4221,12 @@ mod tests {
         let mut kvi = vcpu.create_vcpu_init();
         vm.get_preferred_target(&mut kvi).unwrap();
 
-        fn hypervisor_cpu_error_to_raw_os_error(error: &anyhow::Error) -> libc::c_int {
-            let cause = error.chain().next().expect("should have root cause");
-            cause
+        fn hypervisor_cpu_error_to_raw_os_error(
+            error: &(dyn StdError + Send + Sync + 'static),
+        ) -> libc::c_int {
+            error
                 .downcast_ref::<errno::Error>()
-                .unwrap_or_else(|| panic!("should be io::Error but is: {cause:?}"))
+                .unwrap_or_else(|| panic!("should be io::Error but is: {error:?}"))
                 .errno() as libc::c_int
         }
 
@@ -4179,7 +4236,7 @@ mod tests {
                 .get_regs()
                 .expect_err("should fail as vCPU is not initialized");
             let io_error_raw = if let HypervisorCpuError::GetAarchCoreRegister(error) = error {
-                hypervisor_cpu_error_to_raw_os_error(&error)
+                hypervisor_cpu_error_to_raw_os_error(&*error)
             } else {
                 panic!("get_regs() must fail with error HypervisorCpuError::GetAarchCoreRegister");
             };
@@ -4193,7 +4250,7 @@ mod tests {
                 .set_regs(&state)
                 .expect_err("should fail as vCPU is not initialized");
             let io_error_raw = if let HypervisorCpuError::SetAarchCoreRegister(error) = error {
-                hypervisor_cpu_error_to_raw_os_error(&error)
+                hypervisor_cpu_error_to_raw_os_error(&*error)
             } else {
                 panic!("set_regs() must fail with error HypervisorCpuError::SetAarchCoreRegister");
             };

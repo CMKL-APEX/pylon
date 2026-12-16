@@ -17,7 +17,7 @@ pub struct PylonVmmState {
     initial_active_vcpus: u32,
     shm_file: File,
     shared_page: NonNull<PylonSharedPage>,   // mmap of shm_file, MAP_SHARED
-    kick_eventfds: Vec<EventFd>,             // sent to pylond; pylon-kick's MSI-X notifiers
+    kick_eventfds: Vec<EventFd>,             // sent to pylond; raise pylon-kick's MSI-X vectors
     wake_eventfds: Vec<EventFd>,             // sent to pylond; blocking, or non-blocking with park in KVM
     parked_in_kvm: Vec<AtomicBool>,          // per vCPU: parked inside KVM
     park_bounds: Vec<ParkBound>,             // per vCPU: timer and deadline that bound a park in KVM
@@ -88,8 +88,10 @@ MSHV on aarch64, which can't read the guest's counter and timer.
 ### Kick device
 
 `DeviceManager` adds the `pylon-kick` PCI device
-(`vmm/src/pylon_kick.rs`) when `--pylon` is given. Its MSI-X notifiers
-are the kick `eventfd`s, and its BAR0 holds the park doorbell
+(`vmm/src/pylon_kick.rs`) when `--pylon` is given. A relay thread raises
+its MSI-X vector *i* when `pylond` writes vCPU *i*'s kick `eventfd`, or
+marks it pending while the guest has it masked. Its BAR0 holds the park
+doorbell
 ([Enhancements](enhancements.md#kick-delivery-the-pylon-kick-pci-device)).
 
 ### vCPU start: `on_vcpu_thread_start`
