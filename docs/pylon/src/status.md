@@ -19,7 +19,7 @@ The detailed tracker is
 | Forced revocation | When a donor misses its 8 µs deadline, `pylond` signals its vCPU thread, the VMM parks it, and the core moves. Repeated signals back off up to 1 ms. |
 | Parking inside KVM | With `--pylon park=kvm`, the default on KVM hosts (x86_64 and aarch64), a parked vCPU halts inside KVM, so an interrupt (an IPI, a timer) wakes it. `scx_pylon` runs a woken vCPU only on its own VM's CPUs, and `pylond` gives a core to a VM whose vCPU stays woken. This removes the soft lockups of VMs that hold fewer cores than they have vCPUs. See [spec 08](https://github.com/CMKL-APEX/pylon/blob/main/spec/08-park-in-kvm.md). |
 | Adaptive engine | With `--engine-mode adaptive` (opt-in, experimental), the engine sleeps between deadlines and is woken by the VMM and `scx_pylon`: `pylond` uses about 0.02–0.05 CPUs instead of a whole one, at the same work per second on bare metal ([spec 11](https://github.com/CMKL-APEX/pylon/blob/main/spec/11-adaptive-engine.md)). `poll` stays the default. |
-| Snapshot and restore | A VM with `--pylon` can be paused with parked vCPUs, snapshotted and restored on the same host; the snapshot keeps the Pylon configuration, and a restored copy registers with `pylond` under the `vm_id` in its `config.json` ([spec 12](https://github.com/CMKL-APEX/pylon/blob/main/spec/12-snapshot-restore.md)). Live migration is refused. |
+| Snapshot, restore and live migration | A VM with `--pylon` can be paused with parked vCPUs, snapshotted and restored; the snapshot keeps the Pylon configuration, and a restored copy registers with `pylond` under the `vm_id` in its `config.json` ([spec 12](https://github.com/CMKL-APEX/pylon/blob/main/spec/12-snapshot-restore.md)). Live migration moves the VM's registration to the destination's `pylond`, and fails if the destination can't register it ([spec 13](https://github.com/CMKL-APEX/pylon/blob/main/spec/13-live-migration.md)). |
 | Arbitration | Demand evaluation, urgency ordering and donor selection run every tick (see [The arbitration engine](developer-guide/arbitration.md)). Two VMs that both want every core split an odd core by moving it every 10 ms. |
 | Runtime policy | `min_cores`, `max_cores` and `priority_weight` can be changed over the control socket. `min_cores` is a floor under demand: an idle VM holds no cores. |
 | Metering | Core-microseconds, cooperative yields, forced preemptions, handoffs without park, revocation-to-park latency and woken-vCPU time per VM, over the socket and as Prometheus metrics. |
@@ -98,15 +98,15 @@ But:
   just the module ([#56](https://github.com/CMKL-APEX/pylon/issues/56)).
 - **Counter scaling.** `pylond` converts the guest's counter values
   with the offset the VMM measures, assuming the guest counter runs at
-  the host's rate. A VM restored on a host with a different counter rate
-  would break that; restore is tested on the same host only.
+  the host's rate. On x86_64, the VMM refuses to restore or receive a
+  VM whose TSC rate differs from the host's by more than 250 ppm.
 - **The shared page's address.** The page is no longer reported to the
   guest as RAM, and the layout declares it, but it still sits at the fixed
   address `0xFEDF_0000` instead of a PCI BAR ([#59](https://github.com/CMKL-APEX/pylon/issues/59)).
-- **Lifecycle.** Snapshot and restore work on one host, and a restored
-  VM registers as a new one ([spec 12](https://github.com/CMKL-APEX/pylon/blob/main/spec/12-snapshot-restore.md)).
-  Live migration is refused with `--pylon` ([#61](https://github.com/CMKL-APEX/pylon/issues/61)),
-  and so is resizing the vCPUs ([#60](https://github.com/CMKL-APEX/pylon/issues/60)).
+- **Lifecycle.** Snapshot, restore and live migration have been tested
+  on one host only ([spec 12](https://github.com/CMKL-APEX/pylon/blob/main/spec/12-snapshot-restore.md),
+  [spec 13](https://github.com/CMKL-APEX/pylon/blob/main/spec/13-live-migration.md)). Resizing the vCPUs is refused with `--pylon`
+  ([#60](https://github.com/CMKL-APEX/pylon/issues/60)).
   A `pylond` restart is handled: VMs run unmanaged while it is away,
   and register again when it is back.
 - **PCI ID.** `pylon-kick` uses a provisional ID, `0x1AF4:0x10F0`, from
@@ -129,7 +129,6 @@ The next release is `v0.0.13` ([milestone](https://github.com/CMKL-APEX/pylon/mi
 | Report critical sections from the guest. | [#56](https://github.com/CMKL-APEX/pylon/issues/56) |
 | Scale to zero on network traffic. | [#57](https://github.com/CMKL-APEX/pylon/issues/57) |
 | Move the shared page into a PCI BAR; get a PCI ID. | [#59](https://github.com/CMKL-APEX/pylon/issues/59), [#64](https://github.com/CMKL-APEX/pylon/issues/64) |
-| Lifecycle: live migration. | [#61](https://github.com/CMKL-APEX/pylon/issues/61) |
 | MSHV: check that a signal-interrupted run returns cleanly. | [#65](https://github.com/CMKL-APEX/pylon/issues/65) |
 
 [Enhancements](developer-guide/enhancements.md) explains the design of
