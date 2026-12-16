@@ -313,7 +313,7 @@ parallel.
 | A-T6 | `scx-pylon` arm64 build, `vmlinux.h`, live attach, guard | A-T0 | Akkarit Sangpetch (Claude Code) | `pylon/a64-t6-scx-arm64` (#28) | `DONE` | `cargo test -p scx-pylon`; `tests/live_attach.rs` on the reference host | — |
 | A-T7 | CI for aarch64 Pylon crates | A-T2, A-T3, A-T6 | Akkarit Sangpetch (Claude Code) | `pylon/a64-t7-ci` (#29) | `DONE` | Green `pylon-aarch64` job on a hosted arm64 runner | — |
 | A-T8 | aarch64 E2E + perf + book page | A-T2…A-T6 | Akkarit Sangpetch (Claude Code) | `pylon/a64-t8-bench` (#30) | `DONE` (real guests with `pylond --enable-scx` under load, `park=kvm` and `park=vmm`, the idle-state test and Q-A3 data; see notes. The cooperative path with `pv-pylon` in an aarch64 guest stays open) | `cargo test -p pylond --test e2e_pylon`; `pylon-bench --quick` | — |
-| A-T9 | Kick path on GICv3 ITS | spec 06 S4 | *Unassigned* | — | `NOT_STARTED` | Spec 06 §8 S4/S6 checks on aarch64 | — |
+| A-T9 | Kick path on GICv3 ITS | spec 06 S4 | Akkarit Sangpetch (Claude Code) | `pylon/a64-t9-its-kick` | `IN_REVIEW` | Spec 06 §8 S4/S6 checks on aarch64 | S4 passes: the real-KVM kick test runs on aarch64, and in real guests every kick reached its own vCPU through the ITS. S6 measured, not met, as on x86_64. See notes. |
 
 ### 9.2 Handoffs & Questions
 
@@ -515,6 +515,28 @@ Not done: the cooperative path in an aarch64 guest. `pv-pylon` needs the guest k
 Unit tests: `vmm` (`test_boot_park_waits_for_the_request_and_isn_t_a_yield`, and the tag in `test_vcpu_thread_start_tid_and_boot_tag`), `pylond` (`test_park_booted_vcpus_asks_tagged_running_vcpus_after_the_heartbeat`), `pylon-guest-agent` (the CPU pin), and the layout asserts in `pylon-abi`.
 
 **Not verified: x86_64.** The same bring-up wait should apply there in principle (INIT/SIPI to a vCPU whose thread never runs), so the change is architecture-neutral and applies to both; but I haven't booted an x86_64 guest with parked initial vCPUs, before or after. CI covers the x86_64 build and unit tests only.
+
+#### A-T9
+Kernel `7.0.0-1024-nvidia` on the reference host, 2026-12-16. Nothing in the VMM changed: the `pylon-kick` device already passes its BDF as the MSI device ID, which the KVM routing uses as the ITS device ID on aarch64.
+
+**S4, device test.** `kicks_reach_kvm_once_the_guest_enables_the_vector` now also runs on aarch64. It creates two vCPUs and a GICv3 with its ITS, and gives vector 1 event 1 at `GITS_TRANSLATER`. As on x86_64, a kick waits in its `EventFd` while MSI-X is off, the vector is masked or MSI-X is disabled again, and KVM's irqfd takes it otherwise. `cargo test -p vmm --features kvm --lib pylon` passes as root (43 tests). As a user without `/dev/kvm` access, the test skips itself.
+
+**S4, guest.** No guest kernel build tree was at hand for the pinned guest kernel (A-T8's note), so the guest runs the host's own kernel (`/boot/vmlinuz-7.0.0-1024-nvidia`, decompressed) and loads a `pv_pylon.ko` built against the host's headers. The initramfs holds static `busybox`, a static `pylon-guest-agent` (1 ms polling, pinned to CPU 0) and a load of 4 threads that each compute 25 ms and sleep 20 ms. The guest probes `pylon-kick` as `0000:00:02.0` with 4 vectors, and `/proc/interrupts` lists them as `ITS-PCI-MSIX-0000:00:02.0` LPIs, vector *i* affine to CPU *i* (the module's `irq_set_affinity`).
+
+**Runs.** Two such 4-vCPU VMs (`initial_active_vcpus=1`, `min_cores=0`, `max_cores=4`, the default `park=kvm`); `pylond --cores 5-7 --engine-cpu 8 --enable-scx`; 60 s per run, two runs at each grace; `scx_pylon` detached after each run.
+
+| Grace | Kicks per VM | Landed on another CPU | Cooperative / forced parks per VM | Request to `PARKED`, mean (µs) | Request to `PARKED`, p50 / p99 (µs) | Handoff, mean (µs) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 8 µs (default) | 3,523–4,521 | 0 | 0–11 / 3,514–4,523 | 22.7–30.0 | ≤ 20–24 / ≤ 52–80 | 47–70 |
+| 200 µs | 4,496–4,597 | 0 | 4,167–4,365 / 232–362 | 44.6–52.4 | ≤ 30–32 / ≤ 240 | 65–80 |
+
+Latencies are `pylond`'s histograms (bucket upper bounds). They count cooperative and forced parks together.
+
+- **Delivery is right.** In all 8 VM runs, each vector's `/proc/interrupts` count is on its own CPU's column only, the per-vector counts add up to the module's `kicks`, and `forwarded` is 0. So the managed affinity holds through the ITS, and the x86 fallback (forwarding to the right CPU by IPI) is never used.
+- **Cooperative parks work at 200 µs**: 92–95% of revocations, with 14–65 spurious and 34–113 stale kicks per VM. No soft lockup, RCU stall or kernel warning in any guest.
+- **S6 is not met on aarch64 either.** Within 8 µs: 15 of 4,575 and 15 of 4,479 parks for VM 1, 0 and 2 for VM 2. At the default grace, practically every revocation is forced, as on x86_64. The cooperative median here (≤ 32 µs) is lower than x86_64's 66–82 µs, but still 4× the grace. The follow-up is #74's.
+
+Not covered: a guest kernel other than the host's, and the pinned `ch-release` kernel (no build tree for modules).
 
 ---
 

@@ -25,7 +25,7 @@ The detailed tracker is
 | Metering | Core-microseconds, cooperative yields, forced preemptions, handoffs without park, revocation-to-park latency and woken-vCPU time per VM, over the socket and as Prometheus metrics. |
 | `scx_pylon` | Attaches to a `sched_ext` kernel and runs each managed CPU's assigned vCPU thread, keeps vCPU threads' SMT siblings apart, and shares a VM's CPUs with its woken vCPUs. `pylond` attaches it automatically when the kernel supports it. |
 | Kick device and guest module | The `pylon-kick` PCI device delivers revocations to the guest as interrupts, and the `pv-pylon` guest module parks a revoked vCPU at a safe point and reports stranded work. |
-| aarch64 hosts | `pylond`, `scx_pylon` and the VMM side build, run and have CI on aarch64. Real guests run end to end with `scx_pylon` and parking inside KVM, at the unmanaged guest's throughput ([spec 07](https://github.com/CMKL-APEX/pylon/blob/main/spec/07-aarch64-support.md) A-T8). |
+| aarch64 hosts | `pylond`, `scx_pylon` and the VMM side build, run and have CI on aarch64. Real guests run end to end with `scx_pylon` and parking inside KVM, at the unmanaged guest's throughput ([spec 07](https://github.com/CMKL-APEX/pylon/blob/main/spec/07-aarch64-support.md) A-T8). `pylon-kick` delivers kicks through the GICv3 ITS, each to its own vCPU, and `pv-pylon` parks cooperatively in an aarch64 guest (A-T9). |
 
 ## What doesn't work yet
 
@@ -58,6 +58,9 @@ But:
   So forced parks stay the default, as in v0.0.8. This was measured on
   Zen 2 only, which needs some of the costliest x86 mitigations; newer
   x86 CPUs may do better and are still to be measured.
+  On the aarch64 reference host, a cooperative park takes ≤ 32 µs at
+  the median, which is faster but still 4× the grace period
+  ([spec 07](https://github.com/CMKL-APEX/pylon/blob/main/spec/07-aarch64-support.md) A-T9).
 - **Handoffs are slow on x86_64.** On bare metal, from a revocation
   request to the recipient vCPU running takes 100–126 µs at the median
   ([#53](https://github.com/CMKL-APEX/pylon/issues/53); see
@@ -127,7 +130,6 @@ The next release is `v0.0.13` ([milestone](https://github.com/CMKL-APEX/pylon/mi
 | Scale to zero on network traffic. | [#57](https://github.com/CMKL-APEX/pylon/issues/57) |
 | Move the shared page into a PCI BAR; get a PCI ID. | [#59](https://github.com/CMKL-APEX/pylon/issues/59), [#64](https://github.com/CMKL-APEX/pylon/issues/64) |
 | Lifecycle: live migration. | [#61](https://github.com/CMKL-APEX/pylon/issues/61) |
-| aarch64: the kick path on the GICv3 ITS. | [#63](https://github.com/CMKL-APEX/pylon/issues/63) |
 | MSHV: check that a signal-interrupted run returns cleanly. | [#65](https://github.com/CMKL-APEX/pylon/issues/65) |
 
 [Enhancements](developer-guide/enhancements.md) explains the design of
