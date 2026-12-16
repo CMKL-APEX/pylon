@@ -26,10 +26,10 @@ use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant, MissedTickBehavior, interval, sleep, timeout};
 
 use crate::{
-    EngineCounters, Error, LATENCY_BUCKETS_US, LatencyHistogram, MAX_VM_SLOTS, VM_SLOT_NONE,
-    VcpuThread, VmHandle, VmPolicyUpdateRequest, VmPolicyUpdateResponse, VmRegistrationRequest,
-    VmRegistrationResponse, VmSnapshot, VmStats, VmStatsRequest, VmStatsResponse, WakeReason,
-    create_eventfd, pin_current_thread_to_core,
+    EngineCounters, Error, KICKS_ACTION, LATENCY_BUCKETS_US, LatencyHistogram, MAX_VM_SLOTS,
+    VM_SLOT_NONE, VcpuThread, VmHandle, VmKicksRequest, VmKicksResponse, VmPolicyUpdateRequest,
+    VmPolicyUpdateResponse, VmRegistrationRequest, VmRegistrationResponse, VmSnapshot, VmStats,
+    VmStatsRequest, VmStatsResponse, WakeReason, create_eventfd, pin_current_thread_to_core,
 };
 
 /// Maximum number of file descriptors passed in a single `SCM_RIGHTS` registration message
@@ -479,6 +479,42 @@ async fn handle_client_connection(
                 send_json_response_async(&stream, &resp).await
             }
         }
+    } else if let Ok(req) = serde_json::from_slice::<VmKicksRequest>(&payload)
+        && req.action == KICKS_ACTION
+    {
+        // Only the process that registered the VM may point its kicks elsewhere.
+        let peer_pid = peer.and_then(|cred| cred.pid());
+        let snapshot = vm_snapshot.load();
+        let vm = snapshot.iter().find(|vm| {
+            vm.vm_id() == req.vm_id
+                && vm.is_managed_by(peer_uid)
+                && peer_pid.is_some_and(|pid| vm.is_registered_by(pid))
+        });
+        let resp = match vm.map(|vm| vm.replace_kick_irqfds(fds)) {
+            Some(Ok(())) => {
+                info!("Replaced the kick irqfds of VM {}", req.vm_id);
+                VmKicksResponse {
+                    accepted: true,
+                    message: "kicks replaced".to_owned(),
+                }
+            }
+            Some(Err(err)) => {
+                warn!("Refused new kick irqfds for VM {}: {err}", req.vm_id);
+                VmKicksResponse {
+                    accepted: false,
+                    message: err.to_string(),
+                }
+            }
+            None => VmKicksResponse {
+                accepted: false,
+                // The same answer for another process's VM, so its existence doesn't leak.
+                message: format!(
+                    "VM {} not found, or registered by another process",
+                    req.vm_id
+                ),
+            },
+        };
+        send_json_response_async(&stream, &resp).await
     } else {
         let req: VmRegistrationRequest = serde_json::from_slice(&payload).map_err(Error::Json)?;
         let expected_vcpus = req.num_vcpus as usize;
@@ -1041,7 +1077,7 @@ fn write_histogram(body: &mut String, name: &str, vm_id: u64, histogram: &Latenc
 mod tests {
     use std::env::temp_dir;
     use std::future::pending;
-    use std::process::id as process_id;
+    use std::process::{Command, id as process_id};
     use std::sync::Mutex;
 
     use super::*;
@@ -1276,6 +1312,78 @@ mod tests {
         let (resp, registered, _vmm) = register_with_session(&rig).await;
         assert!(resp.accepted, "{resp:?}");
         assert!(registered.load()[0].engine_doorbell().is_some());
+    }
+
+    /// Sends a `VmKicksRequest` for `vm_id` with `kicks` over a socket pair to a `pylond`
+    /// with `registered`, and returns the reply.
+    async fn send_kicks(
+        registered: &Arc<VmSnapshot>,
+        vm_id: u64,
+        kicks: &[OwnedFd],
+    ) -> VmKicksResponse {
+        let (vmm, daemon) = StdUnixStream::pair().unwrap();
+        let req = VmKicksRequest {
+            action: KICKS_ACTION.to_owned(),
+            vm_id,
+        };
+        let payload = serde_json::to_vec(&req).unwrap();
+        let fds: Vec<RawFd> = kicks.iter().map(AsRawFd::as_raw_fd).collect();
+        send_msg_with_fds(vmm.as_raw_fd(), &payload, &fds).unwrap();
+        daemon.set_nonblocking(true).unwrap();
+        let daemon = UnixStream::from_std(daemon).unwrap();
+        handle_client_connection(daemon, Arc::clone(registered), false)
+            .await
+            .unwrap();
+        let mut line = String::new();
+        io::BufRead::read_line(&mut io::BufReader::new(&vmm), &mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    /// The VMM that registered a VM can replace its kick `irqfd`s, as it does for each new
+    /// `pylon-kick` device (`spec/06-guest-kick-path.md` §4.2): the engine's next kick writes
+    /// the new one. A wrong number of them, or an unknown VM, is refused and changes nothing.
+    #[tokio::test]
+    async fn the_registering_vmm_replaces_the_kick_irqfds() {
+        let mut rig = build_test_vm(1, 2, 0, 2, 1);
+        rig.req.session = true;
+        let (resp, registered, _vmm) = register_with_session(&rig).await;
+        assert!(resp.accepted, "{resp:?}");
+        let vm = registered.load()[0].clone();
+
+        let kicks: Vec<OwnedFd> = (0..2).map(|_| create_eventfd().unwrap()).collect();
+        let resp = send_kicks(&registered, 1, &kicks).await;
+        assert!(resp.accepted, "{resp:?}");
+        vm.kick_revoke_irqfd(1).unwrap();
+        assert_eq!(crate::read_eventfd(kicks[1].as_raw_fd()).unwrap(), 1);
+        crate::read_eventfd(rig.kick_fds[1].as_raw_fd()).unwrap_err();
+
+        let other: Vec<OwnedFd> = (0..2).map(|_| create_eventfd().unwrap()).collect();
+        let resp = send_kicks(&registered, 1, &other[..1]).await;
+        assert!(!resp.accepted, "one irqfd for two vCPUs: {resp:?}");
+        let resp = send_kicks(&registered, 2, &other).await;
+        assert!(!resp.accepted, "no VM 2: {resp:?}");
+        vm.kick_revoke_irqfd(0).unwrap();
+        assert_eq!(crate::read_eventfd(kicks[0].as_raw_fd()).unwrap(), 1);
+        crate::read_eventfd(other[0].as_raw_fd()).unwrap_err();
+    }
+
+    /// Another process can't point a VM's kicks elsewhere, even as the same user.
+    #[tokio::test]
+    async fn kicks_from_another_process_are_refused() {
+        let TestVmRig {
+            handle, kick_fds, ..
+        } = build_test_vm(1, 1, 0, 1, 1);
+        let mut vmm = Command::new("sleep").arg("10").spawn().unwrap();
+        let handle = handle.with_vmm_pid(vmm.id() as i32).unwrap();
+        let registered = Arc::new(VmSnapshot::from_pointee(vec![handle.clone()]));
+
+        let kicks = vec![create_eventfd().unwrap()];
+        let resp = send_kicks(&registered, 1, &kicks).await;
+        assert!(!resp.accepted, "{resp:?}");
+        handle.kick_revoke_irqfd(0).unwrap();
+        assert_eq!(crate::read_eventfd(kick_fds[0].as_raw_fd()).unwrap(), 1);
+        vmm.kill().unwrap();
+        vmm.wait().unwrap();
     }
 
     /// A VMM that doesn't ask for a session (`v0.0.8`) gets today's reply, without

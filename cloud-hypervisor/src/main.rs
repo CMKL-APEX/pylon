@@ -9,12 +9,10 @@ mod test_util;
 
 use std::fs::{self, File};
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
-use std::path::Path;
-#[cfg(feature = "guest_debug")]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::from_ref;
 use std::sync::mpsc::channel;
-use std::{any, cmp, env, io, num, process};
+use std::{cmp, env, io, num, process};
 
 use clap::{ArgAction, ArgGroup, Parser, ValueEnum};
 use event_monitor::event;
@@ -169,8 +167,8 @@ enum Error {
     VmRestore(#[source] api::ApiError),
     #[error("Error parsing restore")]
     ParsingRestore(#[source] config::Error),
-    #[error("Failed to join on VMM thread: {0:?}")]
-    ThreadJoin(Box<dyn any::Any + Send>),
+    #[error("VMM thread panicked")]
+    ThreadJoin,
     #[error("VMM thread exited with error")]
     VmmThread(#[source] vmm::Error),
     #[error("Error parsing --api-socket")]
@@ -185,6 +183,12 @@ enum Error {
     MissingDBusServiceName,
     #[error("Error parsing --event-monitor: path or fd required")]
     BareEventMonitor,
+    #[error("Error opening event monitor file {path:?}")]
+    OpenEventMonitor {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
     #[error("Error doing event monitor I/O")]
     EventMonitorIo(#[source] io::Error),
     #[error("Event monitor thread failed")]
@@ -195,9 +199,13 @@ enum Error {
     #[cfg(feature = "guest_debug")]
     #[error("Error parsing --gdb: path required")]
     BareGdb,
-    #[error("Error creating log file")]
-    LogFileCreation(#[source] io::Error),
-    #[error("Error parsing logger format")]
+    #[error("Error creating log file {path:?}")]
+    LogFileCreation {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("Error parsing --log-format")]
     LoggerFormat(#[source] logger::Error),
     #[error("Error setting up logger")]
     LoggerSetup(#[source] log::SetLoggerError),
@@ -372,14 +380,14 @@ struct Cli {
         num_args = 1..,
         group = "vm-config",
     )]
-    device: Option<Vec<String>>,
+    device: Vec<String>,
     #[arg(
         long,
         help = DiskConfig::SYNTAX,
         num_args = 1..,
         group = "vm-config",
     )]
-    disk: Option<Vec<String>>,
+    disk: Vec<String>,
     #[arg(
         long,
         help = "Path to report events on: path=<path> or fd=<fd>",
@@ -398,7 +406,7 @@ struct Cli {
         num_args = 1..,
         group = "vm-config",
     )]
-    fs: Option<Vec<String>>,
+    fs: Vec<String>,
     #[cfg(feature = "fw_cfg")]
     #[arg(
         long,
@@ -419,7 +427,7 @@ struct Cli {
         num_args = 1..,
         group = "vm-config",
     )]
-    generic_vhost_user: Option<Vec<String>>,
+    generic_vhost_user: Vec<String>,
     #[arg(
         long,
         help = "Action when the guest resets",
@@ -468,7 +476,7 @@ struct Cli {
         num_args = 1..,
         group = "vm-config",
     )]
-    landlock_rules: Option<Vec<String>>,
+    landlock_rules: Vec<String>,
     #[arg(
         long,
         help = "Log file. Standard error is used if not specified",
@@ -498,14 +506,14 @@ struct Cli {
         num_args = 1..,
         group = "vm-config",
     )]
-    memory_zone: Option<Vec<String>>,
+    memory_zone: Vec<String>,
     #[arg(
         long,
         help = NetConfig::SYNTAX,
         num_args = 1..,
         group = "vm-config",
     )]
-    net: Option<Vec<String>>,
+    net: Vec<String>,
     #[arg(
         long,
         help = "Do not exit Cloud Hypervisor when the guest shuts down \
@@ -520,14 +528,14 @@ struct Cli {
         num_args = 1..,
         group = "vm-config",
     )]
-    numa: Option<Vec<String>>,
+    numa: Vec<String>,
     #[arg(
         long,
         help = PciSegmentConfig::SYNTAX,
         num_args = 1..,
         group = "vm-config",
     )]
-    pci_segment: Option<Vec<String>>,
+    pci_segment: Vec<String>,
     #[arg(
         long,
         help = PlatformConfig::SYNTAX,
@@ -540,7 +548,7 @@ struct Cli {
         num_args = 1..,
         group = "vm-config",
     )]
-    pmem: Option<Vec<String>>,
+    pmem: Vec<String>,
     #[cfg(feature = "pvmemcontrol")]
     #[arg(long, help = "Enable pvmemcontrol device", group = "vm-config")]
     pvmemcontrol: bool,
@@ -558,7 +566,7 @@ struct Cli {
         num_args = 1..,
         group = "vm-config",
     )]
-    rate_limit_group: Option<Vec<String>>,
+    rate_limit_group: Vec<String>,
     #[arg(
         long,
         help = RestoreConfig::SYNTAX,
@@ -606,7 +614,7 @@ struct Cli {
         num_args = 1..,
         group = "vm-config",
     )]
-    user_device: Option<Vec<String>>,
+    user_device: Vec<String>,
     #[arg(
         short = 'v',
         action = ArgAction::Count,
@@ -620,7 +628,7 @@ struct Cli {
         num_args = 1..,
         group = "vm-config",
     )]
-    vdpa: Option<Vec<String>>,
+    vdpa: Vec<String>,
     #[arg(short = 'V', long, help = "Print version")]
     version: bool,
     #[arg(
@@ -652,72 +660,36 @@ impl<'a> From<&'a Cli> for VmParams<'a> {
         Self {
             cpus: &cli.cpus,
             memory: &cli.memory,
-            memory_zones: cli
-                .memory_zone
-                .as_ref()
-                .map(|values| values.iter().map(String::as_str).collect()),
+            memory_zones: cli.memory_zone.iter().map(String::as_str).collect(),
             firmware: cli.firmware.as_deref(),
             kernel: cli.kernel.as_deref(),
             initramfs: cli.initramfs.as_deref(),
             cmdline: cli.cmdline.as_deref(),
-            rate_limit_groups: cli
-                .rate_limit_group
-                .as_ref()
-                .map(|values| values.iter().map(String::as_str).collect()),
-            disks: cli
-                .disk
-                .as_ref()
-                .map(|values| values.iter().map(String::as_str).collect()),
-            net: cli
-                .net
-                .as_ref()
-                .map(|values| values.iter().map(String::as_str).collect()),
+            rate_limit_groups: cli.rate_limit_group.iter().map(String::as_str).collect(),
+            disks: cli.disk.iter().map(String::as_str).collect(),
+            net: cli.net.iter().map(String::as_str).collect(),
             rng: &cli.rng,
             balloon: cli.balloon.as_deref(),
-            fs: cli
-                .fs
-                .as_ref()
-                .map(|values| values.iter().map(String::as_str).collect()),
-            generic_vhost_user: cli
-                .generic_vhost_user
-                .as_ref()
-                .map(|values| values.iter().map(String::as_str).collect()),
-            pmem: cli
-                .pmem
-                .as_ref()
-                .map(|values| values.iter().map(String::as_str).collect()),
+            fs: cli.fs.iter().map(String::as_str).collect(),
+            generic_vhost_user: cli.generic_vhost_user.iter().map(String::as_str).collect(),
+            pmem: cli.pmem.iter().map(String::as_str).collect(),
             serial: &cli.serial,
             console: &cli.console,
             #[cfg(target_arch = "x86_64")]
             debug_console: &cli.debug_console,
-            devices: cli
-                .device
-                .as_ref()
-                .map(|values| values.iter().map(String::as_str).collect()),
-            user_devices: cli
-                .user_device
-                .as_ref()
-                .map(|values| values.iter().map(String::as_str).collect()),
-            vdpa: cli
-                .vdpa
-                .as_ref()
-                .map(|values| values.iter().map(String::as_str).collect()),
+            devices: cli.device.iter().map(String::as_str).collect(),
+            user_devices: cli.user_device.iter().map(String::as_str).collect(),
+            vdpa: cli.vdpa.iter().map(String::as_str).collect(),
             vsock: cli.vsock.as_deref(),
             #[cfg(feature = "pvmemcontrol")]
             pvmemcontrol: cli.pvmemcontrol,
             pvpanic: cli.pvpanic,
-            numa: cli
-                .numa
-                .as_ref()
-                .map(|values| values.iter().map(String::as_str).collect()),
+            numa: cli.numa.iter().map(String::as_str).collect(),
             watchdog: cli.watchdog,
             rtc: cli.rtc.as_deref(),
             #[cfg(feature = "guest_debug")]
             gdb: cli.gdb.is_some(),
-            pci_segments: cli
-                .pci_segment
-                .as_ref()
-                .map(|values| values.iter().map(String::as_str).collect()),
+            pci_segments: cli.pci_segment.iter().map(String::as_str).collect(),
             platform: cli.platform.as_deref(),
             tpm: cli.tpm.as_deref(),
             #[cfg(feature = "igvm")]
@@ -725,10 +697,7 @@ impl<'a> From<&'a Cli> for VmParams<'a> {
             #[cfg(feature = "sev_snp")]
             host_data: cli.host_data.as_deref(),
             landlock_enable: cli.landlock,
-            landlock_rules: cli
-                .landlock_rules
-                .as_ref()
-                .map(|values| values.iter().map(String::as_str).collect()),
+            landlock_rules: cli.landlock_rules.iter().map(String::as_str).collect(),
             #[cfg(feature = "fw_cfg")]
             fw_cfg_config: cli.fw_cfg_config.as_deref(),
             #[cfg(feature = "ivshmem")]
@@ -806,7 +775,12 @@ fn start_vmm(
 
     let log_file: Box<dyn io::Write + Send> =
         if let Some(ref file) = cmd_arguments.log_file.as_ref() {
-            Box::new(File::create(Path::new(file)).map_err(Error::LogFileCreation)?)
+            Box::new(
+                File::create(Path::new(file)).map_err(|e| Error::LogFileCreation {
+                    path: PathBuf::from(file),
+                    source: e,
+                })?,
+            )
         } else {
             Box::new(io::stderr())
         };
@@ -900,7 +874,6 @@ fn start_vmm(
     let mut event_monitor = cmd_arguments
         .event_monitor
         .as_ref()
-        .as_ref()
         .map(|monitor_config| {
             let mut parser = OptionParser::new();
             parser.add("path").add("fd");
@@ -916,13 +889,14 @@ fn start_vmm(
                 // SAFETY: fd is valid
                 Ok(Some(unsafe { File::from_raw_fd(fd) }))
             } else if parser.is_set("path") {
+                let path = PathBuf::from(parser.get("path").unwrap());
                 Ok(Some(
                     fs::OpenOptions::new()
                         .write(true)
                         .create(true)
                         .truncate(true)
-                        .open(parser.get("path").unwrap())
-                        .map_err(Error::EventMonitorIo)?,
+                        .open(&path)
+                        .map_err(|e| Error::OpenEventMonitor { path, source: e })?,
                 ))
             } else {
                 Err(Error::BareEventMonitor)
@@ -961,15 +935,17 @@ fn start_vmm(
         (None, None) => Ok(None),
     }?;
 
-    if let Some(monitor) = event_monitor {
-        vmm::start_event_monitor_thread(
-            monitor,
-            &seccomp_action,
-            landlock_enable,
-            exit_evt.try_clone().unwrap(),
-        )
-        .map_err(Error::EventMonitorThread)?;
-    }
+    let _event_monitor_thread = event_monitor
+        .map(|monitor| {
+            vmm::start_event_monitor_thread(
+                monitor,
+                &seccomp_action,
+                landlock_enable,
+                exit_evt.try_clone().unwrap(),
+            )
+            .map_err(Error::EventMonitorThread)
+        })
+        .transpose()?;
 
     event!("vmm", "starting");
 
@@ -1051,7 +1027,8 @@ fn start_vmm(
     vmm_thread_handle
         .thread_handle
         .join()
-        .map_err(Error::ThreadJoin)?
+        // The default panic hook already printed the panic message.
+        .map_err(|_| Error::ThreadJoin)?
         .map_err(Error::VmmThread)?;
 
     if let Some(api_handle) = vmm_thread_handle.http_api_handle {
@@ -1167,7 +1144,7 @@ fn main() {
     let (api_socket_path, api_socket_fd) = match parse_api_socket(&cmd_arguments) {
         Ok(p) => p,
         Err(top_error) => {
-            cloud_hypervisor::cli_print_error_chain(&top_error, "Cloud Hypervisor", |_, _, _| None);
+            util::cli_print_error_chain(&top_error, "Cloud Hypervisor", |_, _, _| None);
             process::exit(1);
         }
     };
@@ -1180,7 +1157,7 @@ fn main() {
             0
         }
         Err(top_error) => {
-            cloud_hypervisor::cli_print_error_chain(&top_error, "Cloud Hypervisor", |_, _, _| None);
+            util::cli_print_error_chain(&top_error, "Cloud Hypervisor", |_, _, _| None);
             1
         }
     };
@@ -1196,7 +1173,7 @@ mod tests {
     use std::mem::zeroed;
     use std::path::PathBuf;
     use std::ptr::from_mut;
-    use std::thread;
+    use std::{assert_matches, thread};
 
     use clap::{CommandFactory, Parser};
     use vmm::config::VmParams;
@@ -1218,7 +1195,7 @@ mod tests {
     #[test]
     fn test_cli_options_sorted() {
         let command = Cli::command();
-        assert_args_sorted(|| command.get_arguments());
+        assert_args_sorted(command.get_arguments());
     }
 
     #[test]
@@ -1249,14 +1226,12 @@ mod tests {
             let mut args = vec!["cloud-hypervisor", "--api-socket", "/tmp/api.sock"];
             args.extend(options);
             let matches = Cli::try_parse_from(&args).unwrap();
-            assert!(
-                matches!(
-                    (GuestResetAction::from(matches.guest_reset_action), expected),
-                    (GuestResetAction::ResetVm, GuestResetAction::ResetVm)
-                        | (GuestResetAction::ExitVmm, GuestResetAction::ExitVmm)
-                        | (GuestResetAction::ShutdownVm, GuestResetAction::ShutdownVm)
-                ),
-                "args: {args:?}",
+            assert_matches!(
+                (GuestResetAction::from(matches.guest_reset_action), expected),
+                (GuestResetAction::ResetVm, GuestResetAction::ResetVm)
+                    | (GuestResetAction::ExitVmm, GuestResetAction::ExitVmm)
+                    | (GuestResetAction::ShutdownVm, GuestResetAction::ShutdownVm),
+                "args: {args:?}"
             );
         }
     }
@@ -1428,18 +1403,18 @@ mod tests {
                 #[cfg(target_arch = "x86_64")]
                 kvm_hint_realtime: false,
                 max_phys_bits: 46,
-                affinity: None,
+                affinity: Box::new([]),
                 features: CpuFeatures::default(),
                 nested: false,
                 core_scheduling: CoreScheduling::Vm,
                 profile: Default::default(),
                 #[cfg(target_arch = "x86_64")]
-                cpuid_overrides: Vec::new(),
+                cpuid_overrides: Box::new([]),
             },
             memory: MemoryConfig {
                 size: 536_870_912,
                 mergeable: false,
-                hotplug_method: HotplugMethod::Acpi,
+                hotplug_method: HotplugMethod::VirtioMem,
                 hotplug_size: None,
                 hotplugged_size: None,
                 shared: false,
@@ -1447,7 +1422,7 @@ mod tests {
                 hugepage_size: None,
                 prefault: false,
                 reserve: None,
-                zones: None,
+                zones: Box::new([]),
                 thp: true,
             },
             payload: Some(PayloadConfig {
@@ -1462,17 +1437,17 @@ mod tests {
                 #[cfg(feature = "fw_cfg")]
                 fw_cfg_config: None,
             }),
-            rate_limit_groups: None,
-            disks: None,
-            net: None,
+            rate_limit_groups: Box::new([]),
+            disks: vec![],
+            net: vec![],
             rng: RngConfig {
                 src: PathBuf::from("/dev/urandom"),
                 pci_common: PciDeviceCommonConfig::default(),
             },
             balloon: None,
-            fs: None,
-            generic_vhost_user: None,
-            pmem: None,
+            fs: vec![],
+            generic_vhost_user: vec![],
+            pmem: vec![],
             serial: SerialConfig {
                 output: ConsoleOutput::Null,
             },
@@ -1482,24 +1457,24 @@ mod tests {
             },
             #[cfg(target_arch = "x86_64")]
             debug_console: DebugConsoleConfig::default(),
-            devices: None,
-            user_devices: None,
-            vdpa: None,
+            devices: vec![],
+            user_devices: vec![],
+            vdpa: vec![],
             vsock: None,
             pvpanic: false,
             #[cfg(feature = "pvmemcontrol")]
             pvmemcontrol: None,
             iommu: false,
-            numa: None,
+            numa: Box::new([]),
             watchdog: false,
             rtc: None,
             #[cfg(feature = "guest_debug")]
             gdb: false,
-            pci_segments: None,
+            pci_segments: Box::new([]),
             platform: None,
             tpm: None,
             landlock_enable: false,
-            landlock_rules: None,
+            landlock_rules: Box::new([]),
             #[cfg(feature = "ivshmem")]
             ivshmem: None,
             pylon: None,
@@ -1606,15 +1581,15 @@ mod tests {
                 vec!["cloud-hypervisor", "--kernel", "/path/to/kernel", "--memory", "size=1G,hotplug_size=1G"],
                 r#"{
                     "payload": {"kernel": "/path/to/kernel"},
-                    "memory": {"size": 1073741824, "hotplug_method": "Acpi", "hotplug_size": 1073741824}
+                    "memory": {"size": 1073741824, "hotplug_method": "VirtioMem", "hotplug_size": 1073741824}
                 }"#,
                 true,
             ),
             (
-                vec!["cloud-hypervisor", "--kernel", "/path/to/kernel", "--memory", "size=1G,hotplug_method=virtio-mem,hotplug_size=1G"],
+                vec!["cloud-hypervisor", "--kernel", "/path/to/kernel", "--memory", "size=1G,hotplug_method=acpi,hotplug_size=1G"],
                 r#"{
                     "payload": {"kernel": "/path/to/kernel"},
-                    "memory": {"size": 1073741824, "hotplug_method": "VirtioMem", "hotplug_size": 1073741824}
+                    "memory": {"size": 1073741824, "hotplug_method": "Acpi", "hotplug_size": 1073741824}
                 }"#,
                 true,
             )]

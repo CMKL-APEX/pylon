@@ -128,6 +128,19 @@ A small PCI device, created when `--pylon` is set:
   When `pylond` writes one, the irqfd route delivers the MSI. No new hypervisor
   plumbing is needed, and the same path works with MSHV's interrupt manager.
 
+  *Since the December 2026 upstream sync (#168, #170):* upstream removed
+  `create_group_mut` and `set_notifier`, which nothing else used. The device
+  now creates an ordinary MSI-X group and hands `pylond` the group's own
+  irqfds (`InterruptSourceGroup::notifier`) as the kick `EventFd`s, with a
+  `kicks` request on the control socket. A kick is still injected by KVM from
+  `pylond`'s write. A new device, at a reboot or a restore, has new irqfds and
+  sends them again. Until the first device exists, the kick `EventFd`s sent at
+  registration are the VMM's own, which nothing reads, so an early kick is
+  lost and the forced path (§4.4) applies. A relay thread, which raised the
+  vectors from the VMM's own `EventFd`s, was tried first: its wake-up put
+  request→`PARKED` at about 180 µs (p50) against about 30 µs, and made half of
+  the cooperative parks forced at a 200 µs grace.
+
   *As implemented (S4):* the first design took the group's own notifiers and
   sent those instead. That would have made registration wait for the device,
   and a guest reboot, which creates a new device, would have left `pylond`

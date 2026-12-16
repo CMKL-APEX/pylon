@@ -5,8 +5,8 @@
 
 use std::ffi::CString;
 use std::fs::File;
-use std::io::Write;
-use std::os::unix::io::{AsRawFd, FromRawFd};
+use std::io::{Read, Write};
+use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::ptr::{NonNull, null_mut};
@@ -155,6 +155,25 @@ pub enum Error {
 
 /// How long the VMM waits for `pylond`'s reply to its registration.
 const DAEMON_REPLY_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Replaces a registered VM's kick `irqfd`s, with one per vCPU attached
+/// (`replace_kick_irqfds`).
+#[derive(Serialize)]
+struct DaemonKicksPayload {
+    /// `KICKS_ACTION`.
+    action: &'static str,
+    vm_id: u64,
+}
+
+/// `pylond`'s answer to a `DaemonKicksPayload`.
+#[derive(Deserialize)]
+struct DaemonKicksReply {
+    accepted: bool,
+    message: String,
+}
+
+/// The `action` of a `DaemonKicksPayload`.
+const KICKS_ACTION: &str = "kicks";
 
 /// `pylond`'s reply to a registration (`VmRegistrationResponse` in `pylond`), ended by a
 /// newline (or, from `pylond` 0.0.8, by closing the connection).
@@ -375,9 +394,11 @@ pub struct PylonVmmState {
     shm_file: File,
     /// The whole shared memory file, `PYLON_SHM_FILE_SIZE` bytes, starting with the shared page.
     shared_page: NonNull<PylonSharedPage>,
-    /// One per vCPU. `pylond` writes one to deliver a revocation; the `pylon-kick` device
-    /// installs them as its MSI-X notifiers (`vmm/src/pylon_kick.rs`).
-    kick_eventfds: Vec<EventFd>,
+    /// One per vCPU, written by `pylond` to deliver a revocation: `EventFd`s that nothing
+    /// reads until the `pylon-kick` device exists, then the device's MSI-X `irqfd`s
+    /// (`replace_kick_irqfds`). Each registration sends the current ones. Holding the lock
+    /// across a registration or a replacement keeps the two from interleaving.
+    kick_eventfds: Mutex<Vec<EventFd>>,
     /// One per vCPU, written by `pylond` when it assigns a core. Non-blocking when vCPUs park
     /// inside KVM: the vCPU thread then only checks it after an exit.
     wake_eventfds: Vec<EventFd>,
@@ -589,7 +610,7 @@ impl PylonVmmState {
             initial_active_vcpus,
             shm_file,
             shared_page,
-            kick_eventfds,
+            kick_eventfds: Mutex::new(kick_eventfds),
             wake_eventfds,
             parked_in_kvm: (0..num_vcpus).map(|_| AtomicBool::new(false)).collect(),
             park_bounds: (0..num_vcpus).map(|_| ParkBound::default()).collect(),
@@ -779,9 +800,12 @@ impl PylonVmmState {
             serde_json::to_vec(&payload).map_err(|e| Error::DaemonRegister(io::Error::other(e)))?;
         json_bytes.push(b'\n');
 
+        // Held until the reply: a `pylon-kick` device created meanwhile replaces the kicks
+        // after this registration, not before it.
+        let kicks = self.kick_eventfds.lock().unwrap();
         let mut fds = Vec::with_capacity(1 + 2 * (self.max_vcpus as usize));
         fds.push(self.shm_file.as_raw_fd());
-        for kick in &self.kick_eventfds {
+        for kick in kicks.iter() {
             fds.push(kick.as_raw_fd());
         }
         for wake in &self.wake_eventfds {
@@ -1004,9 +1028,70 @@ impl PylonVmmState {
         self.wake_eventfds.get(vcpu_id as usize)
     }
 
-    /// Returns the kick `EventFd` for `vcpu_id`, which raises its `pylon-kick` MSI-X vector.
-    pub fn kick_eventfd(&self, vcpu_id: u32) -> Option<&EventFd> {
-        self.kick_eventfds.get(vcpu_id as usize)
+    /// Makes `irqfds`, one per vCPU, the VM's kick `irqfd`s: the MSI-X `irqfd`s of its
+    /// `pylon-kick` device, which a new device, at a reboot or a restore, replaces
+    /// (`spec/06-guest-kick-path.md` §4.2). Keeps them for the next registration, and hands
+    /// them to `pylond` now if it manages the VM. A `pylond` that refuses them, such as one
+    /// from before 0.0.13, keeps writing the old ones, and no kick reaches the guest: every
+    /// revocation is then forced.
+    pub fn replace_kick_irqfds(&self, irqfds: Vec<EventFd>) {
+        let mut kicks = self.kick_eventfds.lock().unwrap();
+        *kicks = irqfds;
+        let Some(socket_path) = &self.config.socket else {
+            return;
+        };
+        if !self.is_managed() {
+            return;
+        }
+        match self.send_kick_irqfds(socket_path, &kicks) {
+            Ok(()) => info!(
+                "Pylon: pylond kicks VM {} through its pylon-kick device",
+                self.config.vm_id
+            ),
+            Err(e) => warn!(
+                "Pylon: pylond didn't take VM {}'s kick irqfds, so its kicks don't reach the \
+                 guest and every revocation is forced: {e}",
+                self.config.vm_id
+            ),
+        }
+    }
+
+    /// A copy of vCPU `vcpu_id`'s current kick `EventFd`.
+    #[cfg(test)]
+    pub(crate) fn kick_eventfd(&self, vcpu_id: u32) -> Option<EventFd> {
+        let kicks = self.kick_eventfds.lock().unwrap();
+        kicks
+            .get(vcpu_id as usize)
+            .map(|kick| kick.try_clone().unwrap())
+    }
+
+    /// Sends `kicks` to `pylond` as the VM's kick `irqfd`s and waits for its answer.
+    fn send_kick_irqfds(&self, socket_path: &Path, kicks: &[EventFd]) -> result::Result<(), Error> {
+        let mut stream = UnixStream::connect(socket_path).map_err(Error::DaemonConnect)?;
+        let payload = DaemonKicksPayload {
+            action: KICKS_ACTION,
+            vm_id: self.config.vm_id,
+        };
+        let mut json_bytes =
+            serde_json::to_vec(&payload).map_err(|e| Error::DaemonRegister(io::Error::other(e)))?;
+        json_bytes.push(b'\n');
+        let fds: Vec<RawFd> = kicks.iter().map(AsRawFd::as_raw_fd).collect();
+        stream
+            .send_with_fds(&[json_bytes.as_slice()], &fds)
+            .map_err(|e| Error::DaemonRegister(e.into()))?;
+        stream
+            .set_read_timeout(Some(DAEMON_REPLY_TIMEOUT))
+            .map_err(Error::DaemonRegister)?;
+        let mut reply = Vec::new();
+        stream
+            .read_to_end(&mut reply)
+            .map_err(Error::DaemonRegister)?;
+        let reply: DaemonKicksReply = serde_json::from_slice(reply.trim_ascii_end())
+            .map_err(|e| Error::DaemonRegister(io::Error::other(e)))?;
+        if !reply.accepted {
+            return Err(Error::DaemonRejected(reply.message));
+        }
+        Ok(())
     }
 
     /// Stores the Linux kernel thread ID (`gettid()`) into the vCPU's host slot, then into its
@@ -1822,7 +1907,7 @@ mod tests {
     use pylon_abi::VCPU_STATE_WAKING;
     use tempfile::TempDir;
     #[cfg(feature = "kvm")]
-    use vm_memory::{Address, GuestMemoryRegion};
+    use vm_memory::{Address, GuestAddressSpace, GuestMemoryRegion};
     use vmm_sys_util::signal::register_signal_handler;
 
     use super::*;
@@ -2896,6 +2981,81 @@ mod tests {
         );
     }
 
+    /// `pylon-kick`'s irqfds become the kick `EventFd`s: kept for the next registration, and
+    /// sent to `pylond` at once while it manages the VM, with one `EventFd` per vCPU that
+    /// reaches the device's irqfd.
+    #[test]
+    fn replaced_kicks_go_to_pylond_while_it_manages_the_vm() {
+        let dir = TempDir::new().unwrap();
+        let sock_path = dir.path().join("pylond.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let cfg = PylonConfig::parse(&format!("park=vmm,socket={},vm_id=7", sock_path.display()))
+            .unwrap();
+        let state = PylonVmmState::new(&cfg, 2, 2).unwrap();
+        let irqfds = || -> Vec<EventFd> {
+            (0..2)
+                .map(|_| EventFd::new(libc::EFD_NONBLOCK).unwrap())
+                .collect()
+        };
+
+        // Unmanaged: kept, and nothing is sent.
+        let first = irqfds();
+        state.replace_kick_irqfds(first.iter().map(|fd| fd.try_clone().unwrap()).collect());
+        state.kick_eventfd(1).unwrap().write(1).unwrap();
+        assert_eq!(first[1].read().unwrap(), 1);
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        listener.set_nonblocking(false).unwrap();
+
+        // Managed: sent to `pylond`.
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 512];
+            let mut iov = [libc::iovec {
+                iov_base: buf.as_mut_ptr().cast(),
+                iov_len: buf.len(),
+            }];
+            let mut fds = [0i32; 8];
+            // SAFETY: `iov` points to `buf` and `fds` has room for 8 FDs.
+            let (bytes_read, fds_read) =
+                unsafe { stream.recv_with_fds(&mut iov, &mut fds) }.unwrap();
+            let kicks: Vec<EventFd> = fds[..fds_read]
+                .iter()
+                // SAFETY: each FD came with the message, and nothing else owns it.
+                .map(|&fd| unsafe { EventFd::from_raw_fd(fd) })
+                .collect();
+            let msg: serde_json::Value = serde_json::from_slice(&buf[..bytes_read]).unwrap();
+            (&stream)
+                .write_all(b"{\"accepted\":true,\"message\":\"kicks replaced\"}\n")
+                .unwrap();
+            (msg, kicks)
+        });
+        state.set_managed();
+        let second = irqfds();
+        state.replace_kick_irqfds(second.iter().map(|fd| fd.try_clone().unwrap()).collect());
+        let (msg, kicks) = server.join().unwrap();
+        assert_eq!(msg["action"], "kicks");
+        assert_eq!(msg["vm_id"], 7);
+        assert_eq!(kicks.len(), 2);
+        kicks[1].write(1).unwrap();
+        assert_eq!(second[1].read().unwrap(), 1);
+        first[1].read().unwrap_err();
+
+        // The next registration sends them too.
+        let server = serve_one_registration(
+            UnixListener::bind(dir.path().join("again.sock")).unwrap(),
+            br#"{"accepted":true,"message":"ok"}"#,
+        );
+        state
+            .register_with_daemon(&dir.path().join("again.sock"))
+            .unwrap();
+        let (_, fds_read, _) = server.join().unwrap();
+        assert_eq!(fds_read, 5);
+    }
+
     #[test]
     fn test_daemon_rejection_is_an_error() {
         let dir = TempDir::new().unwrap();
@@ -2982,6 +3142,7 @@ mod tests {
 
         let code_gpa = GuestAddress(0x1000);
         let guest_mem = GuestMemory::from_ranges(&[(code_gpa, 0x1000)]).unwrap();
+        let guest_mem = guest_mem.memory();
         for (index, region) in guest_mem.iter().enumerate() {
             // SAFETY: `region` is a valid GuestRegion backed by anonymous memory.
             unsafe {
@@ -3132,6 +3293,7 @@ mod tests {
             // `b .`, the branch to itself, at the start of one page of guest memory.
             let code_gpa = GuestAddress(0x4000_0000);
             let guest_mem = GuestMemory::from_ranges(&[(code_gpa, 0x1000)]).unwrap();
+            let guest_mem = guest_mem.memory();
             for (index, region) in guest_mem.iter().enumerate() {
                 // SAFETY: `region` is a valid GuestRegion backed by anonymous memory, which
                 // the vCPU thread keeps alive by owning `guest_mem`.
@@ -3381,6 +3543,7 @@ mod tests {
 
         let code_gpa = GuestAddress(0x1000);
         let guest_mem = GuestMemory::from_ranges(&[(code_gpa, 0x2000)]).unwrap();
+        let guest_mem = guest_mem.memory();
         for (index, region) in guest_mem.iter().enumerate() {
             // SAFETY: `region` is a valid GuestRegion backed by anonymous memory.
             unsafe {

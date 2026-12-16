@@ -6,12 +6,12 @@
 //! `pylon-kick`: the PCI device that delivers Pylon revocations to the guest as interrupts
 //! (`spec/06-guest-kick-path.md` §4.2).
 //!
-//! Each vCPU has one MSI-X vector. Its notifier is the vCPU's kick `EventFd` from
-//! [`PylonVmmState`], which the VMM already hands to `pylond` at registration, so a kick from
-//! `pylond` raises the vector once the guest driver has unmasked it. The `EventFd`s outlive the
-//! device: a rebooted VM gets a new device with the same notifiers, and `pylond` keeps the ones
-//! it has. While the guest hasn't enabled a vector, or has masked it, a kick waits in the
-//! `EventFd`, and KVM injects it once the vector is enabled.
+//! Each vCPU has one MSI-X vector. The device hands `pylond`, through [`PylonVmmState`], the
+//! vectors' `irqfd`s as the vCPUs' kick `EventFd`s, so a kick from `pylond` is injected by
+//! KVM, with no VMM thread on the way. While the guest hasn't enabled a vector, or has masked
+//! it, the vector's `irqfd` is out of KVM: a kick waits in it, and KVM injects it once the
+//! guest unmasks the vector. A rebooted or restored VM gets a new device with new `irqfd`s,
+//! which replace the old ones in `pylond`.
 //!
 //! BAR0 holds the read-only identification registers and the park doorbell. BAR1 holds the
 //! MSI-X table and pending bit array.
@@ -25,10 +25,10 @@ use std::{io, result};
 
 use log::{debug, error};
 use pci::{
-    BarReprogrammingParams, MSIX_CONFIG_ID, MSIX_TABLE_ENTRY_SIZE, MaybeMutInterruptSourceGroup,
-    MsixCap, MsixConfig, PCI_CONFIGURATION_ID, PciBarConfiguration, PciBarPrefetchable,
-    PciBarRegionType, PciBdf, PciClassCode, PciConfiguration, PciDevice, PciDeviceError,
-    PciHeaderType, PciSubclass,
+    MSIX_CONFIG_ID, MSIX_TABLE_ENTRY_SIZE, MsixCap, MsixConfig, PCI_CONFIGURATION_ID,
+    PciBarConfiguration, PciBarPrefetchable, PciBarRegionType, PciBdf, PciClassCode,
+    PciConfiguration, PciDevice, PciDeviceError, PciHeaderType, PciSubclass,
+    UNASSIGNED_BAR_ADDRESS,
 };
 use pylon_abi::{
     MAX_VCPUS, PYLON_ABI_VERSION, PYLON_KICK_BAR0_SIZE, PYLON_KICK_DEVICE_ID,
@@ -38,16 +38,15 @@ use pylon_abi::{
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use vm_allocator::{AddressAllocator, SystemAllocator};
+use vm_device::Resource;
 use vm_device::interrupt::{
     InterruptIndex, InterruptManager, InterruptSourceConfig, InterruptSourceGroup,
     MsiIrqGroupConfig, MsiIrqSourceConfig,
 };
-use vm_device::{BusDevice, Resource};
-use vm_memory::{Address, GuestAddress};
 use vm_migration::{
     Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable, state_from_id,
 };
+use vmm_sys_util::eventfd::EventFd;
 
 use crate::pylon::{self, PylonVmmState};
 
@@ -68,8 +67,11 @@ pub enum Error {
     #[error("Failed to create the pylon-kick MSI-X interrupt group")]
     CreateInterruptGroup(#[source] io::Error),
 
-    #[error("Failed to install the kick EventFd of vCPU {0} as its MSI-X notifier")]
-    SetNotifier(u32, #[source] io::Error),
+    #[error("Failed to get the irqfd of MSI-X vector {0}")]
+    Irqfd(u32, #[source] io::Error),
+
+    #[error("MSI-X vector {0} has no irqfd")]
+    NoIrqfd(u32),
 
     #[error("Failed to read the saved pylon-kick state")]
     RestoreState(#[source] MigratableError),
@@ -107,52 +109,49 @@ pub struct PylonKickDevice {
     shm_gpa: u64,
     configuration: PciConfiguration,
     msix_config: Arc<Mutex<MsixConfig>>,
-    interrupt_group: MaybeMutInterruptSourceGroup,
-    bar_regions: Vec<PciBarConfiguration>,
+    interrupt_group: Arc<dyn InterruptSourceGroup>,
     /// The VM's Pylon state, whose guest page a snapshot saves.
     pylon: Arc<PylonVmmState>,
 }
 
 impl PylonKickDevice {
-    /// Creates the device for `state`'s VM. Its MSI-X vector *i* is raised by writing vCPU
-    /// *i*'s kick `EventFd`. With `snapshot`, the device's own snapshot, it restores the saved
-    /// PCI and MSI-X state and writes back the guest's part of the shared page.
+    /// Creates the device for `state`'s VM, and makes its MSI-X `irqfd`s the vCPUs' kick
+    /// `EventFd`s, so that `pylond` raises vector *i* by writing vCPU *i*'s. With `snapshot`,
+    /// the device's own snapshot, it restores the saved PCI and MSI-X state and writes back
+    /// the guest's part of the shared page.
     pub fn create(
         id: String,
         bdf: PciBdf,
         state: &Arc<PylonVmmState>,
         interrupt_manager: &dyn InterruptManager<GroupConfig = MsiIrqGroupConfig>,
-        vm: &dyn hypervisor::Vm,
         snapshot: Option<&Snapshot>,
     ) -> result::Result<Self, Error> {
         let num_vcpus = state.max_vcpus();
         let group = interrupt_manager
-            .create_group_mut(MsiIrqGroupConfig {
+            .create_group(MsiIrqGroupConfig {
                 base: 0,
                 count: num_vcpus as InterruptIndex,
             })
             .map_err(Error::CreateInterruptGroup)?;
-        {
-            let mut group = group.lock().unwrap();
-            for vcpu_id in 0..num_vcpus {
-                let kick = state
-                    .kick_eventfd(vcpu_id)
-                    .map(|fd| fd.try_clone())
-                    .transpose()
-                    .map_err(|e| Error::SetNotifier(vcpu_id, e))?;
+        let irqfds = (0..num_vcpus)
+            .map(|vector| {
                 group
-                    .set_notifier(vcpu_id as InterruptIndex, kick, vm)
-                    .map_err(|e| Error::SetNotifier(vcpu_id, e))?;
-            }
-        }
-        Self::new(
+                    .notifier(vector as InterruptIndex)
+                    .map_err(|e| Error::Irqfd(vector, e))?
+                    .ok_or(Error::NoIrqfd(vector))
+            })
+            .collect::<result::Result<Vec<EventFd>, Error>>()?;
+
+        let device = Self::new(
             id,
             bdf,
             Arc::clone(state),
             state.config().gpa,
-            MaybeMutInterruptSourceGroup::Mutable(group),
+            group,
             snapshot,
-        )
+        )?;
+        state.replace_kick_irqfds(irqfds);
+        Ok(device)
     }
 
     fn new(
@@ -160,7 +159,7 @@ impl PylonKickDevice {
         bdf: PciBdf,
         pylon: Arc<PylonVmmState>,
         shm_gpa: u64,
-        interrupt_group: MaybeMutInterruptSourceGroup,
+        interrupt_group: Arc<dyn InterruptSourceGroup>,
         snapshot: Option<&Snapshot>,
     ) -> result::Result<Self, Error> {
         let num_vcpus = pylon.max_vcpus();
@@ -170,7 +169,7 @@ impl PylonKickDevice {
         let msix_config = Arc::new(Mutex::new(
             MsixConfig::new(
                 num_vcpus as u16,
-                interrupt_group.clone(),
+                Arc::clone(&interrupt_group),
                 bdf.into(),
                 msix_state,
             )
@@ -205,17 +204,8 @@ impl PylonKickDevice {
             configuration,
             msix_config,
             interrupt_group,
-            bar_regions: Vec::new(),
             pylon,
         })
-    }
-
-    /// Returns the BAR index whose current base address is `base`.
-    fn bar_at(&self, base: u64) -> Option<usize> {
-        self.bar_regions
-            .iter()
-            .find(|bar| bar.addr() == base)
-            .map(PciBarConfiguration::idx)
     }
 
     fn register(&self, offset: u64) -> u32 {
@@ -283,82 +273,66 @@ impl PylonKickDevice {
     }
 }
 
-impl BusDevice for PylonKickDevice {
-    fn read(&mut self, base: u64, offset: u64, data: &mut [u8]) {
-        self.read_bar(base, offset, data);
-    }
-
-    fn write(&mut self, base: u64, offset: u64, data: &[u8]) -> Option<Arc<Barrier>> {
-        self.write_bar(base, offset, data)
-    }
-}
-
 impl PciDevice for PylonKickDevice {
     fn write_config_register(
         &mut self,
         reg_idx: usize,
         offset: u64,
         data: &[u8],
-    ) -> (Vec<BarReprogrammingParams>, Option<Arc<Barrier>>) {
-        (
-            self.configuration
-                .write_config_register(reg_idx, offset, data),
-            None,
-        )
+    ) -> Option<Arc<Barrier>> {
+        self.configuration
+            .write_config_register(reg_idx, offset, data);
+        None
     }
 
     fn read_config_register(&mut self, reg_idx: usize) -> u32 {
         self.configuration.read_reg(reg_idx)
     }
 
-    fn allocate_bars(
+    fn bar_address(&self, bar_idx: usize) -> Option<u64> {
+        self.configuration.bar_address(bar_idx)
+    }
+
+    fn configure_bars(
         &mut self,
-        _allocator: &mut SystemAllocator,
-        mmio32_allocator: &mut AddressAllocator,
-        _mmio64_allocator: &mut AddressAllocator,
         resources: Option<Vec<Resource>>,
     ) -> result::Result<Vec<PciBarConfiguration>, PciDeviceError> {
         // A restored device keeps the addresses the guest saw, and its configuration space
-        // already has the BARs and the MSI-X capability.
+        // already has the BARs and the MSI-X capability. A new one leaves its BARs for the
+        // guest to place.
         let restoring = resources.is_some();
-        let saved_base = |idx: usize| -> result::Result<Option<GuestAddress>, PciDeviceError> {
+        let base = |idx: usize| -> result::Result<u64, PciDeviceError> {
             let Some(resources) = &resources else {
-                return Ok(None);
+                return Ok(UNASSIGNED_BAR_ADDRESS);
             };
             resources
                 .iter()
                 .find_map(|resource| match resource {
-                    Resource::PciBar { index, base, .. } if *index == idx => {
-                        Some(GuestAddress(*base))
-                    }
+                    Resource::PciBar { index, base, .. } if *index == idx => Some(*base),
                     _ => None,
                 })
-                .map(Some)
-                .ok_or(PciDeviceError::MissingResource)
+                .ok_or(PciDeviceError::MissingResource(idx))
         };
         let mut bars = Vec::new();
         for (idx, size) in [
             (REGISTERS_BAR, PYLON_KICK_BAR0_SIZE),
             (MSIX_BAR, MSIX_BAR_SIZE),
         ] {
-            let addr = mmio32_allocator
-                .allocate(saved_base(idx)?, size, Some(size))
-                .ok_or(PciDeviceError::IoAllocationFailed(size))?;
+            let addr = base(idx)?;
             let bar = PciBarConfiguration::default()
                 .set_index(idx)
-                .set_address(addr.raw_value())
+                .set_address(addr)
                 .set_size(size)
                 .set_region_type(PciBarRegionType::Memory32BitRegion)
                 .set_prefetchable(PciBarPrefetchable::NotPrefetchable);
             if !restoring {
                 self.configuration
                     .add_pci_bar(&bar)
-                    .map_err(|e| PciDeviceError::IoRegistrationFailed(addr.raw_value(), e))?;
+                    .map_err(|e| PciDeviceError::IoRegistrationFailed(addr, e))?;
             }
             bars.push(bar);
         }
         if restoring {
-            self.bar_regions.clone_from(&bars);
             return Ok(bars);
         }
 
@@ -372,45 +346,18 @@ impl PciDevice for PylonKickDevice {
         self.configuration
             .add_capability(&msix_cap)
             .map_err(PciDeviceError::CapabilitiesSetup)?;
-
-        self.bar_regions.clone_from(&bars);
         Ok(bars)
     }
 
-    fn free_bars(
-        &mut self,
-        _allocator: &mut SystemAllocator,
-        mmio32_allocator: &mut AddressAllocator,
-        _mmio64_allocator: &mut AddressAllocator,
-    ) -> result::Result<(), PciDeviceError> {
-        for bar in self.bar_regions.drain(..) {
-            mmio32_allocator.free(GuestAddress(bar.addr()), bar.size());
-        }
-        Ok(())
-    }
-
-    fn move_bar(&mut self, bar_idx: usize, new_base: u64) -> io::Result<()> {
-        for bar in self.bar_regions.iter_mut() {
-            if bar.idx() == bar_idx {
-                *bar = bar.set_address(new_base);
-            }
-        }
-        Ok(())
-    }
-
-    fn restore_bar_addr(&mut self, params: &BarReprogrammingParams) {
-        self.configuration.restore_bar_addr(params);
-    }
-
-    fn read_bar(&mut self, base: u64, offset: u64, data: &mut [u8]) {
-        match self.bar_at(base) {
-            Some(REGISTERS_BAR) => self.read_registers(offset, data),
-            Some(MSIX_BAR) if offset < MSIX_PBA_OFFSET => self
+    fn read_bar(&mut self, bar_idx: usize, offset: u64, data: &mut [u8]) {
+        match bar_idx {
+            REGISTERS_BAR => self.read_registers(offset, data),
+            MSIX_BAR if offset < MSIX_PBA_OFFSET => self
                 .msix_config
                 .lock()
                 .unwrap()
                 .read_table(offset - MSIX_TABLE_OFFSET, data),
-            Some(MSIX_BAR) => self
+            MSIX_BAR => self
                 .msix_config
                 .lock()
                 .unwrap()
@@ -419,13 +366,13 @@ impl PciDevice for PylonKickDevice {
         }
     }
 
-    fn write_bar(&mut self, base: u64, offset: u64, data: &[u8]) -> Option<Arc<Barrier>> {
-        match self.bar_at(base) {
-            Some(REGISTERS_BAR) => self.write_registers(offset, data),
-            Some(MSIX_BAR) if offset < MSIX_PBA_OFFSET => {
+    fn write_bar(&mut self, bar_idx: usize, offset: u64, data: &[u8]) -> Option<Arc<Barrier>> {
+        match bar_idx {
+            REGISTERS_BAR => self.write_registers(offset, data),
+            MSIX_BAR if offset < MSIX_PBA_OFFSET => {
                 self.write_msix_table(offset - MSIX_TABLE_OFFSET, data);
             }
-            Some(MSIX_BAR) => self
+            MSIX_BAR => self
                 .msix_config
                 .lock()
                 .unwrap()
@@ -477,26 +424,38 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use pylon_abi::PCPU_UNASSIGNED;
-    #[cfg(target_arch = "x86_64")]
-    use vm_allocator::GsiApic;
     use vm_device::PciBarType;
-    use vm_device::interrupt::{InterruptSourceConfig, InterruptSourceGroup};
-    use vmm_sys_util::eventfd::EventFd;
+    use vm_device::interrupt::InterruptSourceConfig;
 
     use super::*;
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), feature = "kvm"))]
+    use crate::interrupt::MsiInterruptManager;
     use crate::pylon::PylonConfig;
 
     const NUM_VCPUS: u32 = 4;
     const SHM_GPA: u64 = 0x1_FEDF_0000;
 
-    struct TestInterruptSourceGroup;
+    /// A group whose vectors' `irqfd`s are plain `EventFd`s.
+    struct TestInterruptSourceGroup {
+        irqfds: Vec<EventFd>,
+    }
+
+    impl TestInterruptSourceGroup {
+        fn new() -> Self {
+            TestInterruptSourceGroup {
+                irqfds: (0..NUM_VCPUS)
+                    .map(|_| EventFd::new(libc::EFD_NONBLOCK).unwrap())
+                    .collect(),
+            }
+        }
+    }
 
     impl InterruptSourceGroup for TestInterruptSourceGroup {
-        fn trigger(&self, _index: InterruptIndex) -> io::Result<()> {
-            Ok(())
+        fn trigger(&self, index: InterruptIndex) -> io::Result<()> {
+            self.irqfds[index as usize].write(1)
         }
-        fn notifier(&self, _index: InterruptIndex) -> Option<EventFd> {
-            None
+        fn notifier(&self, index: InterruptIndex) -> io::Result<Option<EventFd>> {
+            self.irqfds[index as usize].try_clone().map(Some)
         }
         fn update(
             &self,
@@ -512,112 +471,128 @@ mod tests {
         }
     }
 
+    /// Hands out one `TestInterruptSourceGroup`.
+    struct TestInterruptManager(Arc<TestInterruptSourceGroup>);
+
+    impl InterruptManager for TestInterruptManager {
+        type GroupConfig = MsiIrqGroupConfig;
+
+        fn create_group(
+            &self,
+            _config: MsiIrqGroupConfig,
+        ) -> io::Result<Arc<dyn InterruptSourceGroup>> {
+            Ok(Arc::clone(&self.0) as _)
+        }
+    }
+
     /// A VM's Pylon state with `NUM_VCPUS` vCPUs.
     fn pylon_state(vm_id: u64) -> Arc<PylonVmmState> {
         let config = PylonConfig::parse(&format!("vm_id={vm_id},park=vmm")).unwrap();
         PylonVmmState::new(&config, NUM_VCPUS, NUM_VCPUS).unwrap()
     }
 
-    /// Returns a device with its BARs allocated, and the BARs' base addresses.
-    fn device() -> (PylonKickDevice, u64, u64) {
-        device_for(pylon_state(1), None, None)
+    /// Returns a device with its BARs configured, and its interrupt group.
+    fn device() -> (PylonKickDevice, Arc<TestInterruptSourceGroup>) {
+        let (device, group, _) = device_for(pylon_state(1), None, None);
+        (device, group)
     }
 
-    /// Like `device`, for `pylon`, restored from `snapshot` with the BARs at `resources`.
+    /// Like `device`, for `pylon`, restored from `snapshot` with the BARs at `resources`. Also
+    /// returns the BARs' addresses.
     fn device_for(
         pylon: Arc<PylonVmmState>,
         snapshot: Option<&Snapshot>,
         resources: Option<Vec<Resource>>,
-    ) -> (PylonKickDevice, u64, u64) {
+    ) -> (PylonKickDevice, Arc<TestInterruptSourceGroup>, [u64; 2]) {
+        let group = Arc::new(TestInterruptSourceGroup::new());
         let mut device = PylonKickDevice::new(
             "kick".to_string(),
             PciBdf::new(0, 0, 5, 0),
             pylon,
             SHM_GPA,
-            MaybeMutInterruptSourceGroup::Immutable(Arc::new(TestInterruptSourceGroup)),
+            Arc::clone(&group) as _,
             snapshot,
         )
         .unwrap();
-        let mut allocator = SystemAllocator::new(
-            GuestAddress(0x1000_0000),
-            0x1000_0000,
-            GuestAddress(0x2000_0000),
-            0x1000_0000,
-            #[cfg(target_arch = "x86_64")]
-            &[GsiApic::new(5, 19)],
-            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-            arch::IRQ_BASE,
-        )
-        .unwrap();
-        let mut mmio32 = AddressAllocator::new(GuestAddress(0xc000_0000), 0x100_0000).unwrap();
-        let mut mmio64 = AddressAllocator::new(GuestAddress(0x1_0000_0000), 0x100_0000).unwrap();
-        let bars = device
-            .allocate_bars(&mut allocator, &mut mmio32, &mut mmio64, resources)
-            .unwrap();
+        let bars = device.configure_bars(resources).unwrap();
         assert_eq!(bars.len(), 2);
         assert_eq!(bars[0].idx(), REGISTERS_BAR);
         assert_eq!(bars[1].idx(), MSIX_BAR);
-        (device, bars[0].addr(), bars[1].addr())
+        (device, group, [bars[0].addr(), bars[1].addr()])
     }
 
-    fn read_u32(device: &mut PylonKickDevice, base: u64, offset: u64) -> u32 {
+    fn read_u32(device: &mut PylonKickDevice, bar: usize, offset: u64) -> u32 {
         let mut data = [0u8; 4];
-        device.read_bar(base, offset, &mut data);
+        device.read_bar(bar, offset, &mut data);
         u32::from_le_bytes(data)
     }
 
     #[test]
     fn registers_identify_the_device_and_the_shared_page() {
-        let (mut device, regs, _) = device();
+        let (mut device, _) = device();
 
         assert_eq!(
-            read_u32(&mut device, regs, PYLON_KICK_REG_MAGIC),
+            read_u32(&mut device, REGISTERS_BAR, PYLON_KICK_REG_MAGIC),
             PYLON_MAGIC as u32
         );
         assert_eq!(
-            read_u32(&mut device, regs, PYLON_KICK_REG_ABI_VERSION),
+            read_u32(&mut device, REGISTERS_BAR, PYLON_KICK_REG_ABI_VERSION),
             PYLON_ABI_VERSION
         );
         assert_eq!(
-            read_u32(&mut device, regs, PYLON_KICK_REG_NUM_VCPUS),
+            read_u32(&mut device, REGISTERS_BAR, PYLON_KICK_REG_NUM_VCPUS),
             NUM_VCPUS
         );
         assert_eq!(
-            read_u32(&mut device, regs, PYLON_KICK_REG_SHM_GPA_LO),
+            read_u32(&mut device, REGISTERS_BAR, PYLON_KICK_REG_SHM_GPA_LO),
             0xFEDF_0000
         );
-        assert_eq!(read_u32(&mut device, regs, PYLON_KICK_REG_SHM_GPA_HI), 1);
-        assert_eq!(read_u32(&mut device, regs, PYLON_KICK_REG_PARK_DOORBELL), 0);
-        assert_eq!(read_u32(&mut device, regs, 0x800), 0);
+        assert_eq!(
+            read_u32(&mut device, REGISTERS_BAR, PYLON_KICK_REG_SHM_GPA_HI),
+            1
+        );
+        assert_eq!(
+            read_u32(&mut device, REGISTERS_BAR, PYLON_KICK_REG_PARK_DOORBELL),
+            0
+        );
+        assert_eq!(read_u32(&mut device, REGISTERS_BAR, 0x800), 0);
 
         // Narrower and wider reads see the same little-endian registers.
         let mut byte = [0u8; 1];
-        device.read_bar(regs, PYLON_KICK_REG_MAGIC + 1, &mut byte);
+        device.read_bar(REGISTERS_BAR, PYLON_KICK_REG_MAGIC + 1, &mut byte);
         assert_eq!(byte[0], (PYLON_MAGIC >> 8) as u8);
         let mut gpa = [0u8; 8];
-        device.read_bar(regs, PYLON_KICK_REG_SHM_GPA_LO, &mut gpa);
+        device.read_bar(REGISTERS_BAR, PYLON_KICK_REG_SHM_GPA_LO, &mut gpa);
         assert_eq!(u64::from_le_bytes(gpa), SHM_GPA);
     }
 
     #[test]
     fn doorbell_writes_change_nothing() {
-        let (mut device, regs, _) = device();
+        let (mut device, _) = device();
 
         assert!(
             device
-                .write_bar(regs, PYLON_KICK_REG_PARK_DOORBELL, &2u32.to_le_bytes())
+                .write_bar(
+                    REGISTERS_BAR,
+                    PYLON_KICK_REG_PARK_DOORBELL,
+                    &2u32.to_le_bytes()
+                )
                 .is_none()
         );
-        device.write_bar(regs, PYLON_KICK_REG_NUM_VCPUS, &99u32.to_le_bytes());
+        device.write_bar(
+            REGISTERS_BAR,
+            PYLON_KICK_REG_NUM_VCPUS,
+            &99u32.to_le_bytes(),
+        );
         assert_eq!(
-            read_u32(&mut device, regs, PYLON_KICK_REG_NUM_VCPUS),
+            read_u32(&mut device, REGISTERS_BAR, PYLON_KICK_REG_NUM_VCPUS),
             NUM_VCPUS
         );
     }
 
     #[test]
     fn config_space_has_the_ids_and_an_msix_capability_in_bar1() {
-        let (mut device, _, _) = device();
+        let (mut device, _) = device();
         let ids = u32::from(PYLON_KICK_VENDOR_ID) | (u32::from(PYLON_KICK_DEVICE_ID) << 16);
         assert_eq!(device.read_config_register(0), ids);
         // Subsystem vendor and subsystem ID, at 0x2C.
@@ -643,23 +618,23 @@ mod tests {
 
     #[test]
     fn msix_table_and_pba_live_in_bar1() {
-        let (mut device, regs, msix) = device();
+        let (mut device, _) = device();
 
         // Entry 2's message address, then read it back through the BAR.
         let entry = 2 * MSIX_TABLE_ENTRY_SIZE as u64;
-        device.write_bar(msix, entry, &0xFEE0_0000u32.to_le_bytes());
-        assert_eq!(read_u32(&mut device, msix, entry), 0xFEE0_0000);
+        device.write_bar(MSIX_BAR, entry, &0xFEE0_0000u32.to_le_bytes());
+        assert_eq!(read_u32(&mut device, MSIX_BAR, entry), 0xFEE0_0000);
         assert_eq!(
             device.msix_config.lock().unwrap().table_entries[2].msg_addr_lo,
             0xFEE0_0000
         );
         // Vector control starts masked.
-        assert_eq!(read_u32(&mut device, msix, entry + 12), 1);
-        assert_eq!(read_u32(&mut device, msix, MSIX_PBA_OFFSET), 0);
+        assert_eq!(read_u32(&mut device, MSIX_BAR, entry + 12), 1);
+        assert_eq!(read_u32(&mut device, MSIX_BAR, MSIX_PBA_OFFSET), 0);
 
         // The register BAR is unaffected.
         assert_eq!(
-            read_u32(&mut device, regs, PYLON_KICK_REG_MAGIC),
+            read_u32(&mut device, REGISTERS_BAR, PYLON_KICK_REG_MAGIC),
             PYLON_MAGIC as u32
         );
     }
@@ -673,18 +648,51 @@ mod tests {
         device.write_config_register(cap / 4, 2, &value.to_le_bytes());
     }
 
-    /// A kick is the vCPU's kick `EventFd`, which `pylond` writes. While the guest hasn't
-    /// enabled the vector, the kick stays in the `EventFd`; once it has, KVM's irqfd takes it,
-    /// which leaves the counter at zero. On aarch64 the vector's message goes to the GICv3
-    /// ITS (`spec/07-aarch64-support.md` §4.7).
+    /// `create` makes the device's MSI-X `irqfd`s the vCPUs' kick `EventFd`s: `pylond`
+    /// writing vCPU *i*'s writes vector *i*'s `irqfd`. A new device, as at a reboot, replaces
+    /// them.
+    #[test]
+    fn create_makes_the_msix_irqfds_the_kicks() {
+        let state = pylon_state(1);
+        let create = |group: &Arc<TestInterruptSourceGroup>| {
+            PylonKickDevice::create(
+                "kick".to_string(),
+                PciBdf::new(0, 0, 5, 0),
+                &state,
+                &TestInterruptManager(Arc::clone(group)),
+                None,
+            )
+            .unwrap()
+        };
+
+        let group = Arc::new(TestInterruptSourceGroup::new());
+        let device = create(&group);
+        state.kick_eventfd(3).unwrap().write(1).unwrap();
+        assert_eq!(group.irqfds[3].read().unwrap(), 1);
+        group.irqfds[0].read().unwrap_err();
+
+        drop(device);
+        let rebooted = Arc::new(TestInterruptSourceGroup::new());
+        let _device = create(&rebooted);
+        state.kick_eventfd(3).unwrap().write(1).unwrap();
+        assert_eq!(rebooted.irqfds[3].read().unwrap(), 1);
+        group.irqfds[3].read().unwrap_err();
+    }
+
+    /// A kick is the vCPU's kick `EventFd`, the vector's `irqfd`, which `pylond` writes.
+    /// While the guest hasn't enabled the vector, or has masked it, the kick stays in the
+    /// `EventFd`; once it has, KVM takes it, which leaves the counter at zero. On aarch64 the
+    /// vector's message goes to the GICv3 ITS (`spec/07-aarch64-support.md` §4.7).
     #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), feature = "kvm"))]
     #[test]
     fn kicks_reach_kvm_once_the_guest_enables_the_vector() {
         #[cfg(target_arch = "aarch64")]
         use devices::gic::Gic;
         use hypervisor::HypervisorVmConfig;
-
-        use crate::interrupt::MsiInterruptManager;
+        #[cfg(target_arch = "x86_64")]
+        use vm_allocator::GsiApic;
+        use vm_allocator::SystemAllocator;
+        use vm_memory::GuestAddress;
 
         let Ok(hv) = hypervisor::new() else {
             eprintln!("Skipping real KVM test because /dev/kvm is not accessible");
@@ -731,35 +739,22 @@ mod tests {
             PciBdf::new(0, 0, 5, 0),
             &state,
             &manager,
-            vm.as_ref(),
             None,
         )
         .unwrap();
-        let mut mmio32 = AddressAllocator::new(GuestAddress(0xc000_0000), 0x100_0000).unwrap();
-        let mut mmio64 = AddressAllocator::new(GuestAddress(0x1_0000_0000), 0x100_0000).unwrap();
-        let mut system = SystemAllocator::new(
-            GuestAddress(0x1000_0000),
-            0x1000_0000,
-            GuestAddress(0x2000_0000),
-            0x1000_0000,
-            #[cfg(target_arch = "x86_64")]
-            &[GsiApic::new(0, 24)],
-            #[cfg(target_arch = "aarch64")]
-            arch::IRQ_BASE,
-        )
-        .unwrap();
-        let bars = device
-            .allocate_bars(&mut system, &mut mmio32, &mut mmio64, None)
-            .unwrap();
-        let msix = bars[1].addr();
+        device.configure_bars(None).unwrap();
         let kick = state.kick_eventfd(1).unwrap();
 
         // Vector 1, unmasked, while MSI-X is off.
         let entry = MSIX_TABLE_ENTRY_SIZE as u64;
-        device.write_bar(msix, entry, &(msg_addr as u32).to_le_bytes());
-        device.write_bar(msix, entry + 4, &((msg_addr >> 32) as u32).to_le_bytes());
-        device.write_bar(msix, entry + 8, &msg_data.to_le_bytes());
-        device.write_bar(msix, entry + 12, &0u32.to_le_bytes());
+        device.write_bar(MSIX_BAR, entry, &(msg_addr as u32).to_le_bytes());
+        device.write_bar(
+            MSIX_BAR,
+            entry + 4,
+            &((msg_addr >> 32) as u32).to_le_bytes(),
+        );
+        device.write_bar(MSIX_BAR, entry + 8, &msg_data.to_le_bytes());
+        device.write_bar(MSIX_BAR, entry + 12, &0u32.to_le_bytes());
 
         kick.write(1).unwrap();
         assert_eq!(
@@ -778,10 +773,10 @@ mod tests {
 
         // Masking the vector leaves later kicks in the EventFd, and unmasking it hands them
         // to KVM again.
-        device.write_bar(msix, entry + 12, &1u32.to_le_bytes());
+        device.write_bar(MSIX_BAR, entry + 12, &1u32.to_le_bytes());
         kick.write(1).unwrap();
         assert_eq!(kick.read().unwrap(), 1, "a kick to a masked vector waits");
-        device.write_bar(msix, entry + 12, &0u32.to_le_bytes());
+        device.write_bar(MSIX_BAR, entry + 12, &0u32.to_le_bytes());
         kick.write(1).unwrap();
         assert_eq!(
             kick.read().unwrap_err().kind(),
@@ -802,7 +797,9 @@ mod tests {
     #[test]
     fn a_snapshot_restores_the_guests_view_under_a_new_vm_id() {
         let parent = pylon_state(1);
-        let (mut device, bar0, bar1) = device_for(Arc::clone(&parent), None, None);
+        let (mut device, _, _) = device_for(Arc::clone(&parent), None, None);
+        // Where the guest put the BARs, as the device tree records them.
+        let (bar0, bar1) = (0xc000_0000, 0xc000_1000);
         set_msix_control(&mut device, 0x8000);
         let page = parent.shared_page();
         page.telemetry.guest_heartbeat.store(77, Ordering::Release);
@@ -836,9 +833,9 @@ mod tests {
                 prefetchable: false,
             },
         ];
-        let (mut restored, rbar0, rbar1) =
+        let (mut restored, _, bars) =
             device_for(Arc::clone(&fork), Some(&snapshot), Some(resources));
-        assert_eq!((rbar0, rbar1), (bar0, bar1));
+        assert_eq!(bars, [bar0, bar1]);
         for reg in 0..64 {
             assert_eq!(
                 restored.read_config_register(reg),
@@ -847,7 +844,7 @@ mod tests {
             );
         }
         assert_eq!(
-            read_u32(&mut restored, rbar0, PYLON_KICK_REG_MAGIC),
+            read_u32(&mut restored, REGISTERS_BAR, PYLON_KICK_REG_MAGIC),
             PYLON_MAGIC as u32
         );
 
@@ -877,7 +874,7 @@ mod tests {
                 PciBdf::new(0, 0, 5, 0),
                 pylon_state(1),
                 SHM_GPA,
-                MaybeMutInterruptSourceGroup::Immutable(Arc::new(TestInterruptSourceGroup)),
+                Arc::new(TestInterruptSourceGroup::new()),
                 Some(&snapshot),
             ),
             Err(Error::RestorePage(pylon::Error::SavedPageSize(100)))
