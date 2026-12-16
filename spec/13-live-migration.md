@@ -1,0 +1,217 @@
+# Specification 13: Live Migration of Pylon VMs
+
+> **Status:** `DRAFT`. The rest of #61: live migration
+> (`vm.send-migration` and `vm.receive-migration`) of a VM with
+> `--pylon`, which spec 12 left refused (spec 12 §3.6).
+
+## 1. Motivation
+
+Spec 12 made a Pylon VM's state complete: the snapshot keeps the Pylon
+configuration (`VmConfig.pylon`), `pylon-kick`'s PCI and MSI-X state and
+the guest's part of the shared page, a pause works with parked vCPUs,
+and a vCPU parked inside KVM is saved runnable. Live migration sends the
+same configuration, device state and vCPU state, so most of what it
+needs is there. Migration is still refused at both ends, before anything
+is sent, because the rest isn't:
+
+- **The receiving VMM never sets up Pylon.** `pylon::configure_for_vm`
+  runs only in `Vm::new`. `vm_receive_config` creates the hypervisor VM
+  and the `MemoryManager` itself, and `vm_receive_state` builds the VM
+  with `Vm::new_from_memory_manager`. Without the refusal, the
+  destination would have no shared page and no `pylon-kick` device, and
+  wouldn't register with `pylond`.
+- **Registration would come too early.** `setup_memory_region` registers
+  the VM while the `MemoryManager` is created, which on the receive side
+  is the config step, before any memory is copied. The destination's
+  `pylond` would manage a VM with no vCPU threads and an empty page for
+  the whole precopy.
+- **A registration that fails leaves the VM unmanaged.** At boot that is
+  the right answer: the VM runs, and registers when a `pylond` listens
+  (spec 10). A migrated VM that lands unmanaged has lost its management
+  where the source VM had it. The cases are a destination without
+  `pylond`, one whose `pylond` runs without `scx_pylon` for a
+  `park=kvm` VM, and a `vm_id` that is taken.
+- **On one host, the `vm_id` is taken.** A local migration (a UNIX
+  socket, or TCP to the same host) registers the destination with the
+  `pylond` that the source is still registered with, under the same
+  `vm_id`, which `pylond` refuses while the source's VMM runs.
+- **The source keeps its registration.** It ends only when the source's
+  VMM process exits, which it does after a successful migration, unless
+  `preserve_source` keeps the source VM.
+- **The guest's counter rate may change.** KVM sets the destination
+  vCPUs' TSC rate to the source's (`KVM_SET_TSC_KHZ`) and scales the
+  guest TSC when the hosts differ by more than its tolerance (250 ppm).
+  `pylond` converts the guest's timer deadlines into host counter ticks
+  with an offset only (spec 07 §3), so on such a host every deadline
+  would be off by the rate difference.
+
+## 2. Goals & Non-Goals
+
+**Goals**
+- `vm.send-migration` and `vm.receive-migration` work for a VM with
+  `--pylon`, precopy and postcopy, over TCP and UNIX sockets, between
+  hosts and on one host.
+- The destination registers with its `pylond` once the VM's state is
+  restored, under the same `vm_id`, and is managed as a restored VM is
+  (spec 12 §3.4).
+- A migration that would leave the VM unmanaged at the destination
+  fails, and the source VM resumes, registered again with its `pylond`.
+- A restore, by migration or from a snapshot, onto a host whose TSC rate
+  differs is refused rather than mismanaged.
+
+**Non-Goals**
+- **Keeping the core assignment.** The destination starts with no cores,
+  as a restored VM does. The source's cores are freed when it leaves.
+- **Counter scaling between unlike hosts** (spec 07). This spec refuses
+  them (§3.5).
+- **Changing `--pylon` options on the way**, such as the socket path or
+  `park`. The destination uses the source's configuration; a host whose
+  `pylond` listens elsewhere, or can't take `park=kvm`, fails the
+  migration (§3.2).
+- **Reserving `min_cores`.** `pylond` has no admission control: a VM's
+  `min_cores` is met as cores allow, at boot as after a migration.
+
+## 3. Design
+
+### 3.1 The receiving VMM sets up Pylon
+
+`vm_receive_config` calls `pylon::configure_for_vm` with the received
+configuration before it creates the `MemoryManager`, as `Vm::new` does,
+and marks the state's registration as deferred. The `MemoryManager`'s
+restore branch then maps the shared page (spec 12 §3.3) without
+registering, and `Vm::new_from_memory_manager` creates `pylon-kick` from
+its saved state, which restores the guest's page.
+
+A VMM that receives a VM without `pylon` clears any Pylon state, as
+`configure_for_vm` does for one.
+
+### 3.2 The destination registers once the state is restored
+
+`vm_receive_state` registers the VM after `Vm::new_from_memory_manager`
+and `vm.restore` have succeeded, and before it answers the state
+request. The registration runs on the `pylon-session` thread, as every
+registration does; the receiving thread waits for its first outcome:
+
+- **`pylond` accepts the VM:** the session thread keeps the session,
+  and handles a later `pylond` restart as for any VM (spec 10).
+- **`pylond` refuses it, or nothing listens at the socket:** the state
+  request fails with the reason, so the source's migration fails and
+  its VM resumes. A refusal because the `vm_id` is taken is retried for
+  up to 2 s first (§3.4).
+- **No answer:** retried as the session thread does (`MAX_RETRIES`),
+  then the state request fails.
+
+If the receive fails after the registration, the receiving VMM ends the
+session before it drops the VM, so `pylond` frees the id at once.
+
+### 3.3 The source leaves its `pylond` before sending its state
+
+The source's VM is paused when it sends its final state. Just before
+that, after the last snapshot, the source ends its `pylond` session:
+the session thread closes the connection and waits, and the VM is
+unmanaged (spec 10 §3.2: no vCPU parks, parked vCPUs are woken, which a
+paused VM only sees on resume). `pylond` then frees its cores and its
+`vm_id`.
+
+- **The migration succeeds:** the source's VMM exits, as for any VM.
+  With `preserve_source`, the source VM is kept and joins its `pylond`
+  again; on one host the destination holds the `vm_id`, so the source
+  is refused and runs unmanaged, as a fork with its parent's id does
+  (spec 12 §3.4).
+- **The migration fails or is cancelled before the VM moved:** the
+  source joins its `pylond` again before it resumes, as after a `pylond`
+  restart, and its vCPUs beyond `initial_active_vcpus` are parked again
+  once the guest agent reports.
+- **A postcopy migration fails after the VM moved:** the source's VM is
+  shut down, as today.
+
+### 3.4 `pylond` frees a `vm_id` when its session ends
+
+`pylond` removes VMs whose session closed every second
+(`VM_PRUNE_INTERVAL`), but refuses a registration while the earlier
+VMM's process runs, whether or not its session is open. That made a
+`vm_id` busy for up to a second after the source left, and for as long
+as a `preserve_source` source's process runs. A registration is now
+refused only while the earlier registration's session is open (or,
+without a session, while its VMM runs). The destination's retry of a
+taken `vm_id` (§3.2) covers an older `pylond`.
+
+### 3.5 The counter rate must match
+
+On x86_64 with KVM, restoring a vCPU of a Pylon VM compares the saved
+`tsc_khz` with the destination vCPU's default rate, which is the host's,
+before `KVM_SET_TSC_KHZ`. A difference over 250 ppm fails the restore
+with an error that names both rates. This applies to a snapshot restore
+too, which spec 12 left untested across hosts. A saved state without
+`tsc_khz` passes. aarch64 has nothing to compare: KVM doesn't scale the
+virtual counter, whose rate is the platform's.
+
+### 3.6 The refusal is lifted
+
+`PYLON_MIGRATION_REFUSED` and both checks go.
+
+## 4. Component Changes
+
+### 4.1 VMM
+- `vmm/src/pylon.rs`: deferred registration; `register_and_wait`, which
+  starts the session thread and returns its first outcome; `leave` and
+  `rejoin`, which end and restart the session; `check_counter_rate`.
+- `vmm/src/pylon_session.rs`: a strict first attempt that reports its
+  outcome instead of waiting for a new socket; a leave request that
+  closes the session and waits until rejoin.
+- `vmm/src/lib.rs`: §3.1 in `vm_receive_config`, §3.2 in
+  `vm_receive_state` and the receive's error path, §3.3 in
+  `send_migration` and `check_migration`, §3.6.
+- `vmm/src/cpu.rs`: §3.5 in `Vcpu::restore`.
+
+### 4.2 `pylond`
+- `control.rs`: §3.4.
+
+### 4.3 ABI, `scx_pylon`, guest side
+No change. The ABI version stays 3.
+
+## 5. Compatibility
+
+- **Older destination VMM:** refuses to receive a Pylon VM, as today.
+- **Older source VMM:** refuses to send one, as today.
+- **Older `pylond` at either end:** works. A local migration waits up to
+  a second for the old `pylond` to free the `vm_id` (§3.4).
+
+## 6. Points to Verify
+
+- **V1** A local migration of a VM with three vCPUs parked inside KVM
+  and `pv-pylon`, over TCP and over a UNIX socket: the destination
+  registers under the same `vm_id`, its extra vCPUs are parked again,
+  and its driver keeps taking kicks and parking cooperatively.
+- **V2** The same with `park=vmm`, and with postcopy.
+- **V3** A migration whose destination can't register fails, and the
+  source resumes and registers again.
+- **V4** The source's downtime against a VM without `--pylon`.
+- **V5** A migration between two hosts. *Needs two hosts with KVM.*
+
+## 7. Implementation Steps
+
+1. **M1, `pylond`.** §3.4, with a unit test.
+2. **M2, VMM.** §3.1–3.3, §3.5, §3.6, with unit tests of the session's
+   leave, rejoin and strict first attempt, and of the rate check; V1–V4
+   on a bare-metal host.
+3. **M3, docs.** The book's lifecycle notes, the user guide and the
+   status page.
+
+## 8. Alternatives Considered
+
+- **A handover in `pylond`**, where the destination registers with a
+  flag that replaces the source's registration. It keeps the source
+  managed until the destination takes over, but needs a protocol change
+  and a rule for who may take a VM over. The source is paused by then,
+  so leaving first costs nothing.
+- **Registering at the config step**, so a refusal fails the migration
+  before memory is copied. The destination would be managed with no
+  vCPUs during the whole precopy, and on one host it would collide with
+  the running source.
+- **Scaling counters instead of refusing** (spec 07). It needs the
+  guest's rate in the shared page, which `pylond` would apply to every
+  conversion. A refusal is enough until a fleet mixes TSC rates.
+- **Overriding `--pylon` options in `vm.receive-migration`**, such as a
+  different socket path. Not needed while hosts share a layout; it can
+  be added to `VmReceiveMigrationData` later.
