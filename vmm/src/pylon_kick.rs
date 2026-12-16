@@ -6,12 +6,12 @@
 //! `pylon-kick`: the PCI device that delivers Pylon revocations to the guest as interrupts
 //! (`spec/06-guest-kick-path.md` §4.2).
 //!
-//! Each vCPU has one MSI-X vector, raised when `pylond` writes the vCPU's kick `EventFd` from
-//! [`PylonVmmState`], which the VMM hands to `pylond` at registration. A relay thread waits
-//! on the kick `EventFd`s and raises the vector, or, while the guest has masked it or hasn't
-//! enabled MSI-X, sets its pending bit, which `MsixConfig` delivers once the guest unmasks it.
-//! The `EventFd`s outlive the device: a rebooted VM gets a new device, and a new relay, for
-//! the same `EventFd`s, and `pylond` keeps the ones it has.
+//! Each vCPU has one MSI-X vector. The device hands `pylond`, through [`PylonVmmState`], the
+//! vectors' `irqfd`s as the vCPUs' kick `EventFd`s, so a kick from `pylond` is injected by
+//! KVM, with no VMM thread on the way. While the guest hasn't enabled a vector, or has masked
+//! it, the vector's `irqfd` is out of KVM: a kick waits in it, and KVM injects it once the
+//! guest unmasks the vector. A rebooted or restored VM gets a new device with new `irqfd`s,
+//! which replace the old ones in `pylond`.
 //!
 //! BAR0 holds the read-only identification registers and the park doorbell. BAR1 holds the
 //! MSI-X table and pending bit array.
@@ -20,15 +20,14 @@
 //! writes back what the guest wrote there (`spec/12-snapshot-restore.md` §3.3, §3.4).
 
 use std::any::Any;
-use std::os::fd::AsRawFd;
 use std::sync::{Arc, Barrier, Mutex};
-use std::{io, result, thread};
+use std::{io, result};
 
 use log::{debug, error};
 use pci::{
-    MSIX_CONFIG_ID, MSIX_TABLE_ENTRY_SIZE, MsixCap, MsixConfig, MsixTableEntry,
-    PCI_CONFIGURATION_ID, PciBarConfiguration, PciBarPrefetchable, PciBarRegionType, PciBdf,
-    PciClassCode, PciConfiguration, PciDevice, PciDeviceError, PciHeaderType, PciSubclass,
+    MSIX_CONFIG_ID, MSIX_TABLE_ENTRY_SIZE, MsixCap, MsixConfig, PCI_CONFIGURATION_ID,
+    PciBarConfiguration, PciBarPrefetchable, PciBarRegionType, PciBdf, PciClassCode,
+    PciConfiguration, PciDevice, PciDeviceError, PciHeaderType, PciSubclass,
     UNASSIGNED_BAR_ADDRESS,
 };
 use pylon_abi::{
@@ -41,12 +40,12 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use vm_device::Resource;
 use vm_device::interrupt::{
-    InterruptIndex, InterruptManager, InterruptSourceGroup, MsiIrqGroupConfig,
+    InterruptIndex, InterruptManager, InterruptSourceConfig, InterruptSourceGroup,
+    MsiIrqGroupConfig, MsiIrqSourceConfig,
 };
 use vm_migration::{
     Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable, state_from_id,
 };
-use vmm_sys_util::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
 use vmm_sys_util::eventfd::EventFd;
 
 use crate::pylon::{self, PylonVmmState};
@@ -63,19 +62,16 @@ const MSIX_PBA_OFFSET: u64 = MSIX_BAR_SIZE / 2;
 // One table entry per vCPU has to fit in the table's half of the BAR.
 const _: () = assert!(MAX_VCPUS * MSIX_TABLE_ENTRY_SIZE <= MSIX_PBA_OFFSET as usize);
 
-/// The relay's epoll token for its stop `EventFd`; a kick's token is its vector.
-const STOP_TOKEN: u64 = u64::MAX;
-
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("Failed to create the pylon-kick MSI-X interrupt group")]
     CreateInterruptGroup(#[source] io::Error),
 
-    #[error("Failed to clone the kick EventFd of vCPU {0}")]
-    CloneKick(u32, #[source] io::Error),
+    #[error("Failed to get the irqfd of MSI-X vector {0}")]
+    Irqfd(u32, #[source] io::Error),
 
-    #[error("Failed to start the pylon-kick relay thread")]
-    StartRelay(#[source] io::Error),
+    #[error("MSI-X vector {0} has no irqfd")]
+    NoIrqfd(u32),
 
     #[error("Failed to read the saved pylon-kick state")]
     RestoreState(#[source] MigratableError),
@@ -105,110 +101,6 @@ impl PciSubclass for PylonKickSubclass {
     }
 }
 
-/// Raises MSI-X `vector` for a kick, as a device does for its own interrupt: while the guest
-/// has the vector or the whole function masked, or MSI-X disabled, it sets the vector's
-/// pending bit instead, and `MsixConfig` delivers it when the guest unmasks the vector.
-fn deliver_kick(
-    msix_config: &Mutex<MsixConfig>,
-    group: &dyn InterruptSourceGroup,
-    vector: u16,
-) -> io::Result<()> {
-    let mut msix = msix_config.lock().unwrap();
-    let masked = !msix.enabled()
-        || msix.masked()
-        || msix
-            .table_entries
-            .get(usize::from(vector))
-            .is_none_or(MsixTableEntry::masked);
-    if masked {
-        msix.set_pba_bit(vector, false);
-        return Ok(());
-    }
-    group.trigger(InterruptIndex::from(vector))
-}
-
-/// The thread that turns writes to the kick `EventFd`s into MSI-X interrupts. It inherits the
-/// VMM thread's seccomp filter, as Pylon's session thread does. Dropping it stops the thread.
-struct KickRelay {
-    stop: EventFd,
-    thread: Option<thread::JoinHandle<()>>,
-}
-
-impl KickRelay {
-    /// Starts relaying `kicks`, each the kick `EventFd` for its vector.
-    fn spawn(
-        kicks: Vec<(u16, EventFd)>,
-        msix_config: Arc<Mutex<MsixConfig>>,
-        group: Arc<dyn InterruptSourceGroup>,
-    ) -> io::Result<Self> {
-        let stop = EventFd::new(libc::EFD_NONBLOCK)?;
-        let epoll = Epoll::new()?;
-        for (vector, kick) in &kicks {
-            epoll.ctl(
-                ControlOperation::Add,
-                kick.as_raw_fd(),
-                EpollEvent::new(EventSet::IN, u64::from(*vector)),
-            )?;
-        }
-        epoll.ctl(
-            ControlOperation::Add,
-            stop.as_raw_fd(),
-            EpollEvent::new(EventSet::IN, STOP_TOKEN),
-        )?;
-
-        let thread = thread::Builder::new()
-            .name("pylon_kick".to_string())
-            .spawn(move || {
-                let mut events = vec![EpollEvent::default(); kicks.len() + 1];
-                loop {
-                    let ready = match epoll.wait(-1, &mut events) {
-                        Ok(ready) => ready,
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(e) => {
-                            error!("pylon-kick: the relay stopped: {e}");
-                            return;
-                        }
-                    };
-                    for event in &events[..ready] {
-                        if event.data() == STOP_TOKEN {
-                            return;
-                        }
-                        let Some((vector, kick)) = kicks
-                            .iter()
-                            .find(|(vector, _)| u64::from(*vector) == event.data())
-                        else {
-                            continue;
-                        };
-                        // The kick `EventFd`s don't block: another reader may have drained it.
-                        if kick.read().is_ok()
-                            && let Err(e) = deliver_kick(&msix_config, group.as_ref(), *vector)
-                        {
-                            error!("pylon-kick: failed to raise MSI-X vector {vector}: {e}");
-                        }
-                    }
-                }
-            })?;
-        Ok(KickRelay {
-            stop,
-            thread: Some(thread),
-        })
-    }
-}
-
-impl Drop for KickRelay {
-    fn drop(&mut self) {
-        if let Err(e) = self.stop.write(1) {
-            error!("pylon-kick: failed to stop the relay: {e}");
-            return;
-        }
-        if let Some(thread) = self.thread.take()
-            && thread.join().is_err()
-        {
-            error!("pylon-kick: the relay thread panicked");
-        }
-    }
-}
-
 /// The `pylon-kick` PCI device.
 pub struct PylonKickDevice {
     id: String,
@@ -217,16 +109,16 @@ pub struct PylonKickDevice {
     shm_gpa: u64,
     configuration: PciConfiguration,
     msix_config: Arc<Mutex<MsixConfig>>,
+    interrupt_group: Arc<dyn InterruptSourceGroup>,
     /// The VM's Pylon state, whose guest page a snapshot saves.
     pylon: Arc<PylonVmmState>,
-    /// Relays kicks to the MSI-X vectors until the device is dropped, as at a reboot.
-    relay: Option<KickRelay>,
 }
 
 impl PylonKickDevice {
-    /// Creates the device for `state`'s VM. Its MSI-X vector *i* is raised by writing vCPU
-    /// *i*'s kick `EventFd`. With `snapshot`, the device's own snapshot, it restores the saved
-    /// PCI and MSI-X state and writes back the guest's part of the shared page.
+    /// Creates the device for `state`'s VM, and makes its MSI-X `irqfd`s the vCPUs' kick
+    /// `EventFd`s, so that `pylond` raises vector *i* by writing vCPU *i*'s. With `snapshot`,
+    /// the device's own snapshot, it restores the saved PCI and MSI-X state and writes back
+    /// the guest's part of the shared page.
     pub fn create(
         id: String,
         bdf: PciBdf,
@@ -241,26 +133,24 @@ impl PylonKickDevice {
                 count: num_vcpus as InterruptIndex,
             })
             .map_err(Error::CreateInterruptGroup)?;
-        let mut kicks = Vec::with_capacity(num_vcpus as usize);
-        for vcpu_id in 0..num_vcpus {
-            if let Some(kick) = state.kick_eventfd(vcpu_id) {
-                let kick = kick.try_clone().map_err(|e| Error::CloneKick(vcpu_id, e))?;
-                kicks.push((vcpu_id as u16, kick));
-            }
-        }
+        let irqfds = (0..num_vcpus)
+            .map(|vector| {
+                group
+                    .notifier(vector as InterruptIndex)
+                    .map_err(|e| Error::Irqfd(vector, e))?
+                    .ok_or(Error::NoIrqfd(vector))
+            })
+            .collect::<result::Result<Vec<EventFd>, Error>>()?;
 
-        let mut device = Self::new(
+        let device = Self::new(
             id,
             bdf,
             Arc::clone(state),
             state.config().gpa,
-            Arc::clone(&group),
+            group,
             snapshot,
         )?;
-        device.relay = Some(
-            KickRelay::spawn(kicks, Arc::clone(&device.msix_config), group)
-                .map_err(Error::StartRelay)?,
-        );
+        state.replace_kick_irqfds(irqfds);
         Ok(device)
     }
 
@@ -277,8 +167,13 @@ impl PylonKickDevice {
         let pci_state =
             state_from_id(snapshot, PCI_CONFIGURATION_ID).map_err(Error::RestoreState)?;
         let msix_config = Arc::new(Mutex::new(
-            MsixConfig::new(num_vcpus as u16, interrupt_group, bdf.into(), msix_state)
-                .map_err(|e| Error::RestoreMsix(e.to_string()))?,
+            MsixConfig::new(
+                num_vcpus as u16,
+                Arc::clone(&interrupt_group),
+                bdf.into(),
+                msix_state,
+            )
+            .map_err(|e| Error::RestoreMsix(e.to_string()))?,
         ));
         let configuration = PciConfiguration::new(
             PYLON_KICK_VENDOR_ID,
@@ -308,8 +203,8 @@ impl PylonKickDevice {
             shm_gpa,
             configuration,
             msix_config,
+            interrupt_group,
             pylon,
-            relay: None,
         })
     }
 
@@ -328,6 +223,37 @@ impl PylonKickDevice {
         for (i, byte) in data.iter_mut().enumerate() {
             let offset = offset + i as u64;
             *byte = self.register(offset & !3).to_le_bytes()[(offset & 3) as usize];
+        }
+    }
+
+    /// Writes the MSI-X table, and takes a vector's irqfd out of KVM when the guest masks it.
+    ///
+    /// `MsixConfig` only reroutes unmasked vectors: it relies on a device to check the mask
+    /// before it triggers one. `pylond` writes the kick `EventFd` directly, so a masked vector
+    /// would still fire. Without its irqfd, a kick waits in the `EventFd`; the guest's next
+    /// unmask puts the irqfd back, and KVM then delivers it.
+    fn write_msix_table(&self, offset: u64, data: &[u8]) {
+        let mut msix = self.msix_config.lock().unwrap();
+        let index = (offset / MSIX_TABLE_ENTRY_SIZE as u64) as usize;
+        let was_masked = msix.table_entries.get(index).map(|entry| entry.masked());
+        msix.write_table(offset, data);
+
+        let entry = &msix.table_entries[..];
+        if was_masked == Some(false) && entry[index].masked() && msix.enabled() && !msix.masked() {
+            let config = MsiIrqSourceConfig {
+                high_addr: entry[index].msg_addr_hi,
+                low_addr: entry[index].msg_addr_lo,
+                data: entry[index].msg_data,
+                devid: msix.devid,
+            };
+            if let Err(e) = self.interrupt_group.update(
+                index as InterruptIndex,
+                InterruptSourceConfig::MsiIrq(config),
+                true,
+                true,
+            ) {
+                error!("pylon-kick: failed to mask MSI-X vector {index}: {e}");
+            }
         }
     }
 
@@ -443,11 +369,9 @@ impl PciDevice for PylonKickDevice {
     fn write_bar(&mut self, bar_idx: usize, offset: u64, data: &[u8]) -> Option<Arc<Barrier>> {
         match bar_idx {
             REGISTERS_BAR => self.write_registers(offset, data),
-            MSIX_BAR if offset < MSIX_PBA_OFFSET => self
-                .msix_config
-                .lock()
-                .unwrap()
-                .write_table(offset - MSIX_TABLE_OFFSET, data),
+            MSIX_BAR if offset < MSIX_PBA_OFFSET => {
+                self.write_msix_table(offset - MSIX_TABLE_OFFSET, data);
+            }
             MSIX_BAR => self
                 .msix_config
                 .lock()
@@ -497,8 +421,7 @@ impl Migratable for PylonKickDevice {}
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::{Duration, Instant};
+    use std::sync::atomic::Ordering;
 
     use pylon_abi::PCPU_UNASSIGNED;
     use vm_device::PciBarType;
@@ -512,25 +435,27 @@ mod tests {
     const NUM_VCPUS: u32 = 4;
     const SHM_GPA: u64 = 0x1_FEDF_0000;
 
-    /// Counts the interrupts raised on each vector.
-    #[derive(Default)]
+    /// A group whose vectors' `irqfd`s are plain `EventFd`s.
     struct TestInterruptSourceGroup {
-        triggered: [AtomicUsize; NUM_VCPUS as usize],
+        irqfds: Vec<EventFd>,
     }
 
     impl TestInterruptSourceGroup {
-        fn triggered(&self, vector: usize) -> usize {
-            self.triggered[vector].load(Ordering::Acquire)
+        fn new() -> Self {
+            TestInterruptSourceGroup {
+                irqfds: (0..NUM_VCPUS)
+                    .map(|_| EventFd::new(libc::EFD_NONBLOCK).unwrap())
+                    .collect(),
+            }
         }
     }
 
     impl InterruptSourceGroup for TestInterruptSourceGroup {
         fn trigger(&self, index: InterruptIndex) -> io::Result<()> {
-            self.triggered[index as usize].fetch_add(1, Ordering::AcqRel);
-            Ok(())
+            self.irqfds[index as usize].write(1)
         }
-        fn notifier(&self, _index: InterruptIndex) -> io::Result<Option<EventFd>> {
-            Ok(None)
+        fn notifier(&self, index: InterruptIndex) -> io::Result<Option<EventFd>> {
+            self.irqfds[index as usize].try_clone().map(Some)
         }
         fn update(
             &self,
@@ -566,7 +491,7 @@ mod tests {
         PylonVmmState::new(&config, NUM_VCPUS, NUM_VCPUS).unwrap()
     }
 
-    /// Returns a device with its BARs configured, and the group that counts its interrupts.
+    /// Returns a device with its BARs configured, and its interrupt group.
     fn device() -> (PylonKickDevice, Arc<TestInterruptSourceGroup>) {
         let (device, group, _) = device_for(pylon_state(1), None, None);
         (device, group)
@@ -579,7 +504,7 @@ mod tests {
         snapshot: Option<&Snapshot>,
         resources: Option<Vec<Resource>>,
     ) -> (PylonKickDevice, Arc<TestInterruptSourceGroup>, [u64; 2]) {
-        let group = Arc::new(TestInterruptSourceGroup::default());
+        let group = Arc::new(TestInterruptSourceGroup::new());
         let mut device = PylonKickDevice::new(
             "kick".to_string(),
             PciBdf::new(0, 0, 5, 0),
@@ -723,162 +648,41 @@ mod tests {
         device.write_config_register(cap / 4, 2, &value.to_le_bytes());
     }
 
-    /// Programs vector `vector` with a message and leaves it unmasked.
-    fn unmask_vector(device: &mut PylonKickDevice, vector: u64) {
-        let entry = vector * MSIX_TABLE_ENTRY_SIZE as u64;
-        device.write_bar(MSIX_BAR, entry, &0xFEE0_0000u32.to_le_bytes());
-        device.write_bar(MSIX_BAR, entry + 4, &0u32.to_le_bytes());
-        device.write_bar(MSIX_BAR, entry + 8, &0x30u32.to_le_bytes());
-        device.write_bar(MSIX_BAR, entry + 12, &0u32.to_le_bytes());
-    }
-
-    fn pending(device: &mut PylonKickDevice) -> u32 {
-        read_u32(device, MSIX_BAR, MSIX_PBA_OFFSET)
-    }
-
-    /// A kick raises its vector only while the guest has MSI-X enabled and the vector and the
-    /// function unmasked. Otherwise it leaves the vector pending, and the guest's unmask
-    /// raises it.
+    /// `create` makes the device's MSI-X `irqfd`s the vCPUs' kick `EventFd`s: `pylond`
+    /// writing vCPU *i*'s writes vector *i*'s `irqfd`. A new device, as at a reboot, replaces
+    /// them.
     #[test]
-    fn a_kick_waits_while_its_vector_is_masked() {
-        let (mut device, group) = device();
-        let kick = |device: &PylonKickDevice| {
-            deliver_kick(&device.msix_config, group.as_ref(), 1).unwrap();
+    fn create_makes_the_msix_irqfds_the_kicks() {
+        let state = pylon_state(1);
+        let create = |group: &Arc<TestInterruptSourceGroup>| {
+            PylonKickDevice::create(
+                "kick".to_string(),
+                PciBdf::new(0, 0, 5, 0),
+                &state,
+                &TestInterruptManager(Arc::clone(group)),
+                None,
+            )
+            .unwrap()
         };
 
-        // MSI-X disabled: pending.
-        unmask_vector(&mut device, 1);
-        kick(&device);
-        assert_eq!((group.triggered(1), pending(&mut device)), (0, 0b10));
-
-        // Enabled with the function masked: still pending. Clearing the function mask
-        // raises it.
-        set_msix_control(&mut device, (1 << 15) | (1 << 14));
-        kick(&device);
-        assert_eq!(group.triggered(1), 0);
-        set_msix_control(&mut device, 1 << 15);
-        assert_eq!((group.triggered(1), pending(&mut device)), (1, 0));
-
-        // Enabled and unmasked: raised at once.
-        kick(&device);
-        assert_eq!(group.triggered(1), 2);
-
-        // The vector masked: pending, then raised by the unmask.
-        let control = MSIX_TABLE_ENTRY_SIZE as u64 + 12;
-        device.write_bar(MSIX_BAR, control, &1u32.to_le_bytes());
-        kick(&device);
-        assert_eq!((group.triggered(1), pending(&mut device)), (2, 0b10));
-        device.write_bar(MSIX_BAR, control, &0u32.to_le_bytes());
-        assert_eq!((group.triggered(1), pending(&mut device)), (3, 0));
-
-        // Another vector is untouched.
-        assert_eq!(group.triggered(2), 0);
-    }
-
-    /// Waits up to a second for `done`.
-    fn wait_for(done: impl Fn() -> bool) -> bool {
-        let start = Instant::now();
-        while !done() {
-            if start.elapsed() > Duration::from_secs(1) {
-                return false;
-            }
-            thread::sleep(Duration::from_millis(1));
-        }
-        true
-    }
-
-    /// `pylond` writes a vCPU's kick `EventFd`; the relay raises that vCPU's vector. Once the
-    /// device is dropped, as at a reboot, nothing reads the `EventFd` any more, and the next
-    /// device's relay takes over.
-    #[test]
-    fn the_relay_raises_the_kicked_vcpus_vector_until_the_device_goes() {
-        let state = pylon_state(1);
-        let group = Arc::new(TestInterruptSourceGroup::default());
-        let manager = TestInterruptManager(Arc::clone(&group));
-        let mut device = PylonKickDevice::create(
-            "kick".to_string(),
-            PciBdf::new(0, 0, 5, 0),
-            &state,
-            &manager,
-            None,
-        )
-        .unwrap();
-        device.configure_bars(None).unwrap();
-        unmask_vector(&mut device, 3);
-        set_msix_control(&mut device, 1 << 15);
-
-        let kick = state.kick_eventfd(3).unwrap();
-        kick.write(1).unwrap();
-        assert!(
-            wait_for(|| group.triggered(3) == 1),
-            "the kick raised vector 3"
-        );
-        assert_eq!(group.triggered(0), 0);
+        let group = Arc::new(TestInterruptSourceGroup::new());
+        let device = create(&group);
+        state.kick_eventfd(3).unwrap().write(1).unwrap();
+        assert_eq!(group.irqfds[3].read().unwrap(), 1);
+        group.irqfds[0].read().unwrap_err();
 
         drop(device);
-        kick.write(1).unwrap();
-        thread::sleep(Duration::from_millis(20));
-        assert_eq!(group.triggered(3), 1);
-        assert_eq!(kick.read().unwrap(), 1, "no relay read the kick");
-
-        let mut rebooted = PylonKickDevice::create(
-            "kick".to_string(),
-            PciBdf::new(0, 0, 5, 0),
-            &state,
-            &manager,
-            None,
-        )
-        .unwrap();
-        rebooted.configure_bars(None).unwrap();
-        unmask_vector(&mut rebooted, 3);
-        set_msix_control(&mut rebooted, 1 << 15);
-        kick.write(1).unwrap();
-        assert!(
-            wait_for(|| group.triggered(3) == 2),
-            "the new relay raised it"
-        );
+        let rebooted = Arc::new(TestInterruptSourceGroup::new());
+        let _device = create(&rebooted);
+        state.kick_eventfd(3).unwrap().write(1).unwrap();
+        assert_eq!(rebooted.irqfds[3].read().unwrap(), 1);
+        group.irqfds[3].read().unwrap_err();
     }
 
-    /// Whether `fd` has something to read, without reading it.
-    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), feature = "kvm"))]
-    fn readable(fd: &EventFd) -> bool {
-        let mut pfd = libc::pollfd {
-            fd: fd.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: `pfd` is a valid pollfd for one descriptor that outlives the call.
-        let ret = unsafe { libc::poll(&mut pfd, 1, 0) };
-        assert!(ret >= 0, "poll: {}", io::Error::last_os_error());
-        ret == 1
-    }
-
-    /// Hands out real MSI groups and keeps the last one, so a test can watch its irqfds.
-    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), feature = "kvm"))]
-    struct RecordingInterruptManager {
-        inner: MsiInterruptManager,
-        group: Mutex<Option<Arc<dyn InterruptSourceGroup>>>,
-    }
-
-    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), feature = "kvm"))]
-    impl InterruptManager for RecordingInterruptManager {
-        type GroupConfig = MsiIrqGroupConfig;
-
-        fn create_group(
-            &self,
-            config: MsiIrqGroupConfig,
-        ) -> io::Result<Arc<dyn InterruptSourceGroup>> {
-            let group = self.inner.create_group(config)?;
-            *self.group.lock().unwrap() = Some(Arc::clone(&group));
-            Ok(group)
-        }
-    }
-
-    /// With a real KVM VM: a kick reaches KVM through the vector's irqfd once the guest has
-    /// enabled MSI-X and unmasked the vector. KVM consumes the irqfd's count as it delivers
-    /// the message, so the irqfd reads empty. Before that, and while the vector is masked or
-    /// MSI-X disabled, the kick leaves the vector pending. On aarch64 the vector's message
-    /// goes to the GICv3 ITS (`spec/07-aarch64-support.md` §4.7).
+    /// A kick is the vCPU's kick `EventFd`, the vector's `irqfd`, which `pylond` writes.
+    /// While the guest hasn't enabled the vector, or has masked it, the kick stays in the
+    /// `EventFd`; once it has, KVM takes it, which leaves the counter at zero. On aarch64 the
+    /// vector's message goes to the GICv3 ITS (`spec/07-aarch64-support.md` §4.7).
     #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), feature = "kvm"))]
     #[test]
     fn kicks_reach_kvm_once_the_guest_enables_the_vector() {
@@ -926,10 +730,7 @@ mod tests {
             )
             .unwrap(),
         ));
-        let manager = RecordingInterruptManager {
-            inner: MsiInterruptManager::new(allocator, Arc::clone(&vm)),
-            group: Mutex::new(None),
-        };
+        let manager = MsiInterruptManager::new(allocator, Arc::clone(&vm));
 
         let cfg = PylonConfig::parse("park=vmm").unwrap();
         let state = PylonVmmState::new(&cfg, 2, 2).unwrap();
@@ -942,21 +743,7 @@ mod tests {
         )
         .unwrap();
         device.configure_bars(None).unwrap();
-        let irqfd = manager
-            .group
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .notifier(1)
-            .unwrap()
-            .unwrap();
         let kick = state.kick_eventfd(1).unwrap();
-        // Kicks vCPU 1 and waits for the relay to take the kick.
-        let kick_and_wait = || {
-            kick.write(1).unwrap();
-            assert!(wait_for(|| !readable(kick)), "the relay took the kick");
-        };
 
         // Vector 1, unmasked, while MSI-X is off.
         let entry = MSIX_TABLE_ENTRY_SIZE as u64;
@@ -969,39 +756,38 @@ mod tests {
         device.write_bar(MSIX_BAR, entry + 8, &msg_data.to_le_bytes());
         device.write_bar(MSIX_BAR, entry + 12, &0u32.to_le_bytes());
 
-        kick_and_wait();
+        kick.write(1).unwrap();
         assert_eq!(
-            pending(&mut device),
-            0b10,
+            kick.read().unwrap(),
+            1,
             "a kick before MSI-X is enabled waits"
         );
-        assert!(!readable(&irqfd));
 
-        // Enabled: the kick goes to the irqfd, and KVM takes it from there.
         set_msix_control(&mut device, 1 << 15);
-        kick_and_wait();
-        assert!(!readable(&irqfd), "KVM's irqfd took the kick");
+        kick.write(1).unwrap();
+        assert_eq!(
+            kick.read().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "KVM's irqfd took the kick"
+        );
 
-        // Masking the vector leaves the next kick pending, and unmasking it delivers it.
+        // Masking the vector leaves later kicks in the EventFd, and unmasking it hands them
+        // to KVM again.
         device.write_bar(MSIX_BAR, entry + 12, &1u32.to_le_bytes());
-        kick_and_wait();
-        assert_eq!(
-            pending(&mut device),
-            0b10,
-            "a kick to a masked vector waits"
-        );
+        kick.write(1).unwrap();
+        assert_eq!(kick.read().unwrap(), 1, "a kick to a masked vector waits");
         device.write_bar(MSIX_BAR, entry + 12, &0u32.to_le_bytes());
-        assert_eq!(pending(&mut device), 0, "the unmask delivered it");
-        assert!(!readable(&irqfd), "KVM's irqfd took it");
-
-        // Disabling MSI-X takes the irqfd out of KVM: a kick is left pending.
-        set_msix_control(&mut device, 0);
-        kick_and_wait();
+        kick.write(1).unwrap();
         assert_eq!(
-            pending(&mut device),
-            0b10,
-            "a kick with MSI-X disabled waits"
+            kick.read().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "KVM's irqfd took the kick after the unmask"
         );
+
+        // Disabling MSI-X takes every vector out.
+        set_msix_control(&mut device, 0);
+        kick.write(1).unwrap();
+        assert_eq!(kick.read().unwrap(), 1, "a kick with MSI-X disabled waits");
     }
 
     /// A snapshot keeps the guest's view of the device: its configuration space, its MSI-X
@@ -1088,7 +874,7 @@ mod tests {
                 PciBdf::new(0, 0, 5, 0),
                 pylon_state(1),
                 SHM_GPA,
-                Arc::new(TestInterruptSourceGroup::default()),
+                Arc::new(TestInterruptSourceGroup::new()),
                 Some(&snapshot),
             ),
             Err(Error::RestorePage(pylon::Error::SavedPageSize(100)))

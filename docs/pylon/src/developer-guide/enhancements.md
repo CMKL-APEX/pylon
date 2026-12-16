@@ -139,7 +139,7 @@ both need guest kernel changes (spec 06 Q3,
 | S1 | VMM: the decision table; remove the `Reset` hook. **Done.** | P2, P3 |
 | S2 | `pylond`: stop writing `state`; `SO_PEERCRED`; `tgkill` on deadline; wait for `PARKED`; latency metric. **Done.** | P5, P6 (`pylond`'s part) |
 | S3 | Guest agent telemetry-only; ABI version 2. **Done.** | P4, P6 |
-| S4 | The `pylon-kick` device; the VMM's kick `eventfd`s raise its MSI-X vectors (since #168, through a relay thread). **Done.** | P1 |
+| S4 | The `pylon-kick` device; the VMM's kick `eventfd`s become its MSI-X notifiers (since #170, `pylond` gets the device's own irqfds instead). **Done.** | P1 |
 | S5 | The `pv-pylon` kernel module. **Done** (spec 06 §4.6 items 1–4), except critical sections and `vcpu_is_preempted` ([#56](https://github.com/CMKL-APEX/pylon/issues/56)). | — |
 | S6 | End-to-end latency: kick to `PARKED`, and revocation to recipient running. **Not started** ([#53](https://github.com/CMKL-APEX/pylon/issues/53)). | — |
 

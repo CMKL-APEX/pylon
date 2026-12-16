@@ -16,10 +16,12 @@ runs as `pylond`'s own UID, who see and manage every VM
 
 Messages have no type field. `pylond` decides in this order:
 
-1. **File descriptors attached:** a [registration](#registration).
-2. **An `action` of `"stats"`, `"metrics"` or `"status"`:** a
+1. **File descriptors attached and an `action` of `"kicks"`:** a
+   [kick replacement](#kick-replacement).
+2. **Other file descriptors attached:** a [registration](#registration).
+3. **An `action` of `"stats"`, `"metrics"` or `"status"`:** a
    [stats request](#stats).
-3. **Otherwise:** a [policy update](#policy-update).
+4. **Otherwise:** a [policy update](#policy-update).
 
 A message meant as a stats request with a misspelled `action` is
 therefore treated as a policy update. Because it has no `vm_id`, it's
@@ -74,6 +76,31 @@ drops its registration.
 rejection as a warning; the VM then runs without `pylond`. A registration whose JSON doesn't parse gets no response.
 A registration's `priority_weight` of 0 is stored as 1.
 | `{"accepted": false, "message": "<error>"}` | `num_vcpus` isn't in 1–64; `max_cores` is 0, below `min_cores` or above `num_vcpus`; `kick_signal` isn't `SIGUSR1`, `SIGUSR2` or a real-time signal; the file isn't a `memfd` on shmem sealed with `F_SEAL_SHRINK` and `F_SEAL_GROW`, couldn't be mapped, is smaller than 16,384 bytes, or the header of its shared page or host page is invalid; a kick or wake file descriptor isn't an `eventfd`; or a pidfd for the peer couldn't be opened. |
+
+## Kick replacement
+
+```json
+{"action": "kicks", "vm_id": 17}
+```
+
+Attached: `num_vcpus` `eventfd`s, which replace the registered VM's
+kick `eventfd`s; `pylond`'s next kick to vCPU *i* writes the *i*-th. The
+Pylon VMM sends it each time it creates a VM's `pylon-kick` device (at
+boot, a reboot or a restore), whose MSI-X `irqfd`s they are, so that a
+kick is injected by KVM (spec 06 §4.2). Only the process that registered
+the VM may send it, as the same user, the caller's own UID or root.
+
+| Response | When |
+|---|---|
+| `{"accepted": true, "message": "kicks replaced"}` | Replaced. |
+| `{"accepted": false, "message": "VM 17 not found, or registered by another process"}` | No VM with that id, or one another process registered. |
+| `{"accepted": false, "message": "..."}` | Not one descriptor per vCPU, or one isn't an `eventfd`. The old ones stay. |
+
+A `pylond` from before v0.0.13 reads it as a registration that doesn't
+parse and closes the connection without a response. The VMM then logs a
+warning: `pylond` keeps writing the kick `eventfd`s sent at registration,
+which no longer reach the guest, so every revocation of that VM is
+forced.
 
 ## Stats
 
