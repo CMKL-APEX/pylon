@@ -189,6 +189,28 @@ const fn arm64_timer_reg(crm: u32, op2: u32) -> u64 {
 #[cfg(target_arch = "aarch64")]
 const KVM_REG_ARM_TIMER_CTL: u64 = arm64_timer_reg(3, 1);
 
+// The id of the system register `op0, op1, crn, crm, op2`, as the kernel's
+// `ARM64_SYS_REG` builds it.
+#[cfg(target_arch = "aarch64")]
+const fn arm64_sys_reg_id(op0: u64, op1: u64, crn: u64, crm: u64, op2: u64) -> u64 {
+    KVM_REG_ARM64
+        | KVM_REG_SIZE_U64
+        | KVM_REG_ARM64_SYSREG as u64
+        | ((op0 << KVM_REG_ARM64_SYSREG_OP0_SHIFT) & KVM_REG_ARM64_SYSREG_OP0_MASK as u64)
+        | ((op1 << KVM_REG_ARM64_SYSREG_OP1_SHIFT) & KVM_REG_ARM64_SYSREG_OP1_MASK as u64)
+        | ((crn << KVM_REG_ARM64_SYSREG_CRN_SHIFT) & KVM_REG_ARM64_SYSREG_CRN_MASK as u64)
+        | ((crm << KVM_REG_ARM64_SYSREG_CRM_SHIFT) & KVM_REG_ARM64_SYSREG_CRM_MASK as u64)
+        | (op2 & KVM_REG_ARM64_SYSREG_OP2_MASK as u64)
+}
+
+// MIDR_EL1, REVIDR_EL1 and AIDR_EL1: the implementation ID registers.
+#[cfg(target_arch = "aarch64")]
+const IMPLEMENTATION_ID_REGS: [u64; 3] = [
+    arm64_sys_reg_id(3, 0, 0, 0, 0),
+    arm64_sys_reg_id(3, 0, 0, 0, 6),
+    arm64_sys_reg_id(3, 1, 0, 0, 7),
+];
+
 #[cfg(target_arch = "aarch64")]
 const KVM_REG_ARM_TIMER_CVAL: u64 = arm64_timer_reg(0, 2);
 
@@ -3472,8 +3494,17 @@ impl cpu::Vcpu for KvmVcpu {
             self.set_fpsimd_regs(&state.core_regs)?;
         }
 
-        // Set system registers
+        // Set system registers. Not the implementation ID registers: unless
+        // the VMM enables KVM_CAP_ARM_WRITABLE_IMP_ID_REGS (never done here),
+        // KVM keeps them at the host's boot CPU's values and refuses any
+        // other, while the guest reads those of the CPU it runs on. Writing
+        // them back changes nothing for the guest, and fails a restore or a
+        // migration to a host whose boot CPU is another part of the same
+        // chip (a big.LITTLE system booted on another core type).
         for reg in &state.sys_regs {
+            if IMPLEMENTATION_ID_REGS.contains(&reg.id) {
+                continue;
+            }
             self.fd
                 .set_one_reg(reg.id, &reg.addr.to_le_bytes())
                 .map_err(|e| cpu::HypervisorCpuError::SetSysRegister {
@@ -4003,6 +4034,60 @@ mod tests {
         assert_eq!(KVM_REG_ARM_TIMER_CTL, 0x6030_0000_0013_df19);
         assert_eq!(KVM_REG_ARM_TIMER_CVAL, 0x6030_0000_0013_df02);
         assert_eq!(KVM_REG_ARM_TIMER_CNT, 0x6030_0000_0013_df1a);
+    }
+
+    /// MIDR_EL1, REVIDR_EL1 and AIDR_EL1, as the kernel's `ARM64_SYS_REG` gives them.
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn test_implementation_id_register_ids() {
+        use super::*;
+
+        assert_eq!(
+            IMPLEMENTATION_ID_REGS,
+            [
+                0x6030_0000_0013_c000,
+                0x6030_0000_0013_c006,
+                0x6030_0000_0013_c807
+            ]
+        );
+    }
+
+    /// A saved state whose MIDR_EL1 is another part's (as one saved on a host booted on another
+    /// core type of the same chip) restores, leaving the register as this host's KVM has it:
+    /// KVM refuses another value (`EINVAL`) without KVM_CAP_ARM_WRITABLE_IMP_ID_REGS.
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn test_restore_with_another_midr() {
+        use super::*;
+
+        let hypervisor = KvmHypervisor::new().unwrap();
+        let vm = hypervisor.create_vm(HypervisorVmConfig::default()).unwrap();
+        let vcpu = vm.create_vcpu(0, None).unwrap();
+        let mut kvi = vcpu.create_vcpu_init();
+        vm.get_preferred_target(&mut kvi).unwrap();
+        vcpu.vcpu_init(&kvi).unwrap();
+
+        let mut state: VcpuKvmState = vcpu.state().unwrap().into();
+        let midr = state
+            .sys_regs
+            .iter_mut()
+            .find(|r| r.id == IMPLEMENTATION_ID_REGS[0])
+            .expect("MIDR_EL1 is saved");
+        let own = midr.addr;
+        // Another part number (bits 15:4).
+        midr.addr ^= 0x20;
+        let other = midr.addr;
+
+        assert_ne!(other, own);
+        vcpu.set_state(&state.into()).unwrap();
+
+        let after: VcpuKvmState = vcpu.state().unwrap().into();
+        let midr = after
+            .sys_regs
+            .iter()
+            .find(|r| r.id == IMPLEMENTATION_ID_REGS[0])
+            .unwrap();
+        assert_eq!(midr.addr, own);
     }
 
     /// An unarmed timer reads as disabled, and the guest counter runs at the host's rate, offset
