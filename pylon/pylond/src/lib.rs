@@ -456,6 +456,29 @@ pub struct VmRegistrationResponse {
     pub session: bool,
 }
 
+/// The `action` of a `VmKicksRequest`.
+pub const KICKS_ACTION: &str = "kicks";
+
+/// JSON payload sent over `/run/pylon/pylond.sock`, with one `eventfd` per vCPU, to replace a
+/// registered VM's kick `irqfd`s. The VMM sends it whenever it creates the VM's `pylon-kick`
+/// device, as at boot, a reboot or a restore: the `irqfd`s are the device's MSI-X `irqfd`s,
+/// which a new device replaces (`spec/06-guest-kick-path.md` §4.2). Only the process that
+/// registered the VM may send it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmKicksRequest {
+    /// `KICKS_ACTION`.
+    pub action: String,
+    pub vm_id: u64,
+}
+
+/// JSON response returned by `pylond` after processing a `VmKicksRequest`, followed by a
+/// newline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmKicksResponse {
+    pub accepted: bool,
+    pub message: String,
+}
+
 /// JSON payload sent over `/run/pylon/pylond.sock` to update a running VM's elastic policy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VmPolicyUpdateRequest {
@@ -571,7 +594,9 @@ struct VmHandleInner {
     /// `pylond`'s own UID may change the VM's policy or read its stats.
     owner_uid: Option<u32>,
     shm_mmap: MmapMut,
-    kick_irqfds: Vec<OwnedFd>,
+    /// One per vCPU. The VMM replaces them whenever it creates a new `pylon-kick` device
+    /// (`VmKicksRequest`), while the engine may be writing them.
+    kick_irqfds: ArcSwap<Vec<OwnedFd>>,
     wake_eventfds: Vec<OwnedFd>,
     host_rx_doorbell: AtomicU32,
 }
@@ -669,7 +694,7 @@ impl VmHandle {
                 engine_doorbell: None,
                 owner_uid: None,
                 shm_mmap,
-                kick_irqfds,
+                kick_irqfds: ArcSwap::from_pointee(kick_irqfds),
                 wake_eventfds,
                 host_rx_doorbell: AtomicU32::new(0),
                 vm_slot: AtomicU32::new(u32::from(VM_SLOT_NONE)),
@@ -973,6 +998,12 @@ impl VmHandle {
         uid == 0 || uid == own_uid || self.inner.owner_uid == Some(uid)
     }
 
+    /// Whether `pid` is the VMM process that registered this VM. `false` when the registration
+    /// had no PID.
+    pub fn is_registered_by(&self, pid: i32) -> bool {
+        self.inner.vmm_pid > 0 && self.inner.vmm_pid == pid
+    }
+
     /// Whether the VMM process that registered this VM has exited: `Some(true)` or
     /// `Some(false)` when it is known through a pidfd, `None` when the registration had no PID.
     pub fn vmm_exited(&self) -> Option<bool> {
@@ -1226,15 +1257,29 @@ impl VmHandle {
         if self.is_faulty() {
             return Ok(());
         }
-        let fd = self
-            .inner
-            .kick_irqfds
-            .get(vcpu_idx)
-            .ok_or(Error::VcpuOutOfBounds {
-                vcpu: vcpu_idx,
-                num_vcpus: self.inner.num_vcpus,
-            })?;
+        let fds = self.inner.kick_irqfds.load();
+        let fd = fds.get(vcpu_idx).ok_or(Error::VcpuOutOfBounds {
+            vcpu: vcpu_idx,
+            num_vcpus: self.inner.num_vcpus,
+        })?;
         write_eventfd(fd.as_raw_fd())
+    }
+
+    /// Replaces the VM's kick `irqfd`s with `kick_irqfds`, one `eventfd` per vCPU
+    /// (`VmKicksRequest`). The engine's next kick writes the new ones.
+    pub fn replace_kick_irqfds(&self, kick_irqfds: Vec<OwnedFd>) -> Result<(), Error> {
+        let expected = self.inner.num_vcpus as usize;
+        if kick_irqfds.len() != expected {
+            return Err(Error::InvalidFdCount {
+                actual: kick_irqfds.len(),
+                expected,
+            });
+        }
+        for fd in &kick_irqfds {
+            check_eventfd(fd, self.inner.vm_id)?;
+        }
+        self.inner.kick_irqfds.store(Arc::new(kick_irqfds));
+        Ok(())
     }
 
     /// Signals the wake `eventfd` for `vcpu_idx` to unpark a recipient vCPU thread.
