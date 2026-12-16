@@ -675,10 +675,13 @@ mod tests {
 
     /// A kick is the vCPU's kick `EventFd`, which `pylond` writes. While the guest hasn't
     /// enabled the vector, the kick stays in the `EventFd`; once it has, KVM's irqfd takes it,
-    /// which leaves the counter at zero.
-    #[cfg(all(target_arch = "x86_64", feature = "kvm"))]
+    /// which leaves the counter at zero. On aarch64 the vector's message goes to the GICv3
+    /// ITS (`spec/07-aarch64-support.md` §4.7).
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), feature = "kvm"))]
     #[test]
     fn kicks_reach_kvm_once_the_guest_enables_the_vector() {
+        #[cfg(target_arch = "aarch64")]
+        use devices::gic::Gic;
         use hypervisor::HypervisorVmConfig;
 
         use crate::interrupt::MsiInterruptManager;
@@ -690,14 +693,32 @@ mod tests {
         let vm = hv
             .create_vm(HypervisorVmConfig::default())
             .expect("failed to create KVM VM");
-        vm.create_irq_chip().unwrap();
+        // Vector 1's message: a fixed interrupt to vector 0x30 on APIC 0 on x86_64; on
+        // aarch64, event 1 written to the ITS's GITS_TRANSLATER, with the device ID that
+        // the routing takes from the device's BDF.
+        #[cfg(target_arch = "x86_64")]
+        let (msg_addr, msg_data) = {
+            vm.create_irq_chip().unwrap();
+            (0xFEE0_0000u64, 0x30u32)
+        };
+        #[cfg(target_arch = "aarch64")]
+        let (_vcpus, _gic, msg_addr, msg_data) = {
+            // KVM sets up the vGIC for the vCPUs that exist when it is created.
+            let vcpus: Vec<_> = (0..2).map(|i| vm.create_vcpu(i, None).unwrap()).collect();
+            let config = Gic::create_config(2, None).unwrap();
+            let gic = vm.create_vgic(&config).unwrap();
+            (vcpus, gic, config.msi_addr + 0x1_0040, 1u32)
+        };
         let allocator = Arc::new(Mutex::new(
             SystemAllocator::new(
                 GuestAddress(0x1000_0000),
                 0x1000_0000,
                 GuestAddress(0x2000_0000),
                 0x1000_0000,
+                #[cfg(target_arch = "x86_64")]
                 &[GsiApic::new(0, 24)],
+                #[cfg(target_arch = "aarch64")]
+                arch::IRQ_BASE,
             )
             .unwrap(),
         ));
@@ -721,7 +742,10 @@ mod tests {
             0x1000_0000,
             GuestAddress(0x2000_0000),
             0x1000_0000,
+            #[cfg(target_arch = "x86_64")]
             &[GsiApic::new(0, 24)],
+            #[cfg(target_arch = "aarch64")]
+            arch::IRQ_BASE,
         )
         .unwrap();
         let bars = device
@@ -730,11 +754,11 @@ mod tests {
         let msix = bars[1].addr();
         let kick = state.kick_eventfd(1).unwrap();
 
-        // Vector 1: a fixed interrupt to vector 0x30 on APIC 0, unmasked, while MSI-X is off.
+        // Vector 1, unmasked, while MSI-X is off.
         let entry = MSIX_TABLE_ENTRY_SIZE as u64;
-        device.write_bar(msix, entry, &0xFEE0_0000u32.to_le_bytes());
-        device.write_bar(msix, entry + 4, &0u32.to_le_bytes());
-        device.write_bar(msix, entry + 8, &0x30u32.to_le_bytes());
+        device.write_bar(msix, entry, &(msg_addr as u32).to_le_bytes());
+        device.write_bar(msix, entry + 4, &((msg_addr >> 32) as u32).to_le_bytes());
+        device.write_bar(msix, entry + 8, &msg_data.to_le_bytes());
         device.write_bar(msix, entry + 12, &0u32.to_le_bytes());
 
         kick.write(1).unwrap();
