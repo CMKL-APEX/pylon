@@ -27,8 +27,7 @@ use log::{debug, error};
 use pci::{
     MSIX_CONFIG_ID, MSIX_TABLE_ENTRY_SIZE, MsixCap, MsixConfig, PCI_CONFIGURATION_ID,
     PciBarConfiguration, PciBarPrefetchable, PciBarRegionType, PciBdf, PciClassCode,
-    PciConfiguration, PciDevice, PciDeviceError, PciHeaderType, PciSubclass,
-    UNASSIGNED_BAR_ADDRESS,
+    PciConfiguration, PciDevice, PciDeviceError, PciSubclass, UNASSIGNED_BAR_ADDRESS,
 };
 use pylon_abi::{
     MAX_VCPUS, PYLON_ABI_VERSION, PYLON_KICK_BAR0_SIZE, PYLON_KICK_DEVICE_ID,
@@ -182,7 +181,6 @@ impl PylonKickDevice {
             PciClassCode::BaseSystemPeripheral,
             &PylonKickSubclass::Other,
             None,
-            PciHeaderType::Device,
             PYLON_KICK_VENDOR_ID,
             PYLON_KICK_DEVICE_ID,
             Some(Arc::clone(&msix_config)),

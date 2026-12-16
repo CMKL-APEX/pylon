@@ -45,7 +45,7 @@ use arch::{NumaNodes, layout};
 use block::ImageType;
 use block::error::BlockError;
 use block::factory::{DiskOpenOptions, open_disk};
-#[cfg(target_arch = "aarch64")]
+#[cfg(not(target_arch = "riscv64"))]
 use devices::acpi_tad;
 #[cfg(target_arch = "riscv64")]
 use devices::aia;
@@ -945,7 +945,7 @@ pub struct DeviceManager {
     // ACPI GED notification device
     ged_notification_device: Option<Arc<Mutex<devices::AcpiGedDevice>>>,
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(not(target_arch = "riscv64"))]
     acpi_tad_device: Option<Arc<Mutex<acpi_tad::AcpiTadDevice>>>,
 
     // VM Generation ID device
@@ -1345,7 +1345,7 @@ impl DeviceManager {
             #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
             cmdline_additions: Vec::new(),
             ged_notification_device: None,
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(not(target_arch = "riscv64"))]
             acpi_tad_device: None,
             #[cfg(not(target_arch = "riscv64"))]
             vmgenid_device: None,
@@ -2038,6 +2038,55 @@ impl DeviceManager {
         Ok(())
     }
 
+    #[cfg(not(target_arch = "riscv64"))]
+    fn add_acpi_tad_device(&mut self, snapshot: Option<&Snapshot>) -> DeviceManagerResult<()> {
+        let id = acpi_tad::ACPI_TAD_SNAPSHOT_ID.to_string();
+
+        let state: Option<acpi_tad::AcpiTadState> =
+            state_from_id(snapshot, &id).map_err(DeviceManagerError::RestoreGetState)?;
+
+        let tad_address = match state.as_ref().map(|state| state.address) {
+            #[cfg(target_arch = "aarch64")]
+            Some(address)
+                if address.is_none_or(|address| {
+                    address == layout::LEGACY_ACPI_TAD_MAPPED_IO_START.raw_value()
+                }) =>
+            {
+                layout::LEGACY_ACPI_TAD_MAPPED_IO_START
+            }
+            restored => self
+                .address_manager
+                .allocator
+                .lock()
+                .unwrap()
+                .allocate_platform_mmio_addresses(
+                    restored.flatten().map(GuestAddress),
+                    acpi_tad::ACPI_TAD_MMIO_SIZE,
+                    None,
+                )
+                .ok_or(DeviceManagerError::AllocateMmioAddress)?,
+        };
+
+        let tad_device = Arc::new(Mutex::new(acpi_tad::AcpiTadDevice::new(tad_address, state)));
+        self.device_tree
+            .lock()
+            .unwrap()
+            .insert(id.clone(), device_node!(id, tad_device));
+        self.bus_devices
+            .push(Arc::clone(&tad_device) as Arc<dyn BusDeviceSync>);
+        self.address_manager
+            .mmio_bus
+            .insert(
+                Arc::clone(&tad_device) as Arc<dyn BusDeviceSync>,
+                tad_address.0,
+                acpi_tad::ACPI_TAD_MMIO_SIZE,
+            )
+            .map_err(DeviceManagerError::BusError)?;
+        self.acpi_tad_device = Some(tad_device);
+
+        Ok(())
+    }
+
     fn add_acpi_devices(
         &mut self,
         interrupt_manager: &dyn InterruptManager<GroupConfig = LegacyIrqGroupConfig>,
@@ -2102,6 +2151,9 @@ impl DeviceManager {
 
         #[cfg(not(target_arch = "riscv64"))]
         self.add_vmgenid_device()?;
+
+        #[cfg(not(target_arch = "riscv64"))]
+        self.add_acpi_tad_device(snapshot)?;
 
         let ged_device = Arc::new(Mutex::new(devices::AcpiGedDevice::new(
             interrupt_group,
@@ -2287,28 +2339,6 @@ impl DeviceManager {
                 irq: rtc_irq,
             },
         );
-
-        let tad_address = layout::ACPI_TAD_MAPPED_IO_START;
-        let id = acpi_tad::ACPI_TAD_SNAPSHOT_ID.to_string();
-        let tad_device = Arc::new(Mutex::new(acpi_tad::AcpiTadDevice::new(
-            tad_address,
-            state_from_id(snapshot, &id).map_err(DeviceManagerError::RestoreGetState)?,
-        )));
-        self.device_tree
-            .lock()
-            .unwrap()
-            .insert(id.clone(), device_node!(id, tad_device));
-        self.bus_devices
-            .push(Arc::clone(&tad_device) as Arc<dyn BusDeviceSync>);
-        self.address_manager
-            .mmio_bus
-            .insert(
-                Arc::clone(&tad_device) as Arc<dyn BusDeviceSync>,
-                tad_address.0,
-                acpi_tad::ACPI_TAD_MMIO_SIZE,
-            )
-            .map_err(DeviceManagerError::BusError)?;
-        self.acpi_tad_device = Some(tad_device);
 
         // Add a GPIO device
         let id = String::from(GPIO_DEVICE_NAME);
@@ -6271,7 +6301,7 @@ impl Aml for DeviceManager {
             .to_aml_bytes(sink);
         }
 
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(not(target_arch = "riscv64"))]
         self.acpi_tad_device
             .as_ref()
             .unwrap()
