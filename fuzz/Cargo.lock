@@ -426,7 +426,6 @@ dependencies = [
 name = "hypervisor"
 version = "0.1.0"
 dependencies = [
- "arc-swap",
  "bitfield-struct",
  "concat-idents",
  "iced-x86",
