@@ -8,12 +8,17 @@ version = "0.1.0"
 
 [features]
 kvm = ["kvm-bindings", "kvm-ioctls", "vfio-ioctls/kvm"]
-mshv = ["mshv-bindings", "mshv-ioctls", "mshv_emulator", "vfio-ioctls/mshv"]
+mshv = [
+  "dep:arc-swap",
+  "mshv-bindings",
+  "mshv-ioctls",
+  "mshv_emulator",
+  "vfio-ioctls/mshv",
+]
 mshv_emulator = ["iced-x86", "mshv-bindings"]
 sev_snp = ["dep:bitfield-struct", "igvm", "igvm_defs"]
 
 [dependencies]
-arc-swap = "1.9.1"
 concat-idents = "1.1.5"
 igvm = { workspace = true, optional = true }
 igvm_defs = { workspace = true, optional = true }
@@ -34,6 +39,7 @@ vmm-sys-util = { workspace = true }
 zerocopy = { workspace = true, features = ["derive"] }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
+arc-swap = { version = "1.9.1", optional = true }
 serde_with = { workspace = true, features = ["macros"] }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies.iced-x86]
