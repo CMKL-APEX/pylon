@@ -103,9 +103,10 @@ But:
 - **The shared page's address.** The page is no longer reported to the
   guest as RAM, and the layout declares it, but it still sits at the fixed
   address `0xFEDF_0000` instead of a PCI BAR ([#59](https://github.com/CMKL-APEX/pylon/issues/59)).
-- **Lifecycle.** Snapshot, restore and live migration have been tested
-  on one host only ([spec 12](https://github.com/CMKL-APEX/pylon/blob/main/spec/12-snapshot-restore.md),
-  [spec 13](https://github.com/CMKL-APEX/pylon/blob/main/spec/13-live-migration.md)). Resizing the vCPUs is refused with `--pylon`
+- **Lifecycle.** Snapshot and restore have been tested on one host
+  only ([spec 12](https://github.com/CMKL-APEX/pylon/blob/main/spec/12-snapshot-restore.md)).
+  Live migration has also been tested between two aarch64 hosts, but
+  not between x86_64 hosts ([spec 13](https://github.com/CMKL-APEX/pylon/blob/main/spec/13-live-migration.md) §9). Resizing the vCPUs is refused with `--pylon`
   ([#60](https://github.com/CMKL-APEX/pylon/issues/60)).
   A `pylond` restart is handled: VMs run unmanaged while it is away,
   and register again when it is back.

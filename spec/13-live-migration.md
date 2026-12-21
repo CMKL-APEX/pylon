@@ -1,6 +1,6 @@
 # Specification 13: Live Migration of Pylon VMs
 
-> **Status:** `DRAFT`. The rest of #61: live migration
+> **Status:** `DONE` (M1–M3; results in §9). The rest of #61: live migration
 > (`vm.send-migration` and `vm.receive-migration`) of a VM with
 > `--pylon`, which spec 12 left refused (spec 12 §3.6).
 
@@ -215,3 +215,39 @@ No change. The ABI version stays 3.
 - **Overriding `--pylon` options in `vm.receive-migration`**, such as a
   different socket path. Not needed while hosts share a layout; it can
   be added to `VmReceiveMigrationData` later.
+
+## 9. Result (2026-12-22)
+
+**Setup:** two NVIDIA DGX Spark hosts (GB10, aarch64), spark-1 on
+Linux 7.0.0-1019-nvidia and spark-2 on 7.0.0-1024-nvidia, on one LAN,
+running `main` at `a1d00ba5f`. On each host `pylond` managed CPUs 5–7
+(Cortex-X925) with its engine on CPU 8, `scx_pylon` attached and
+`--revoke-grace-us 200`. The guests had 4 vCPUs and 1 GiB, ran the
+host's kernel from an initramfs that loads `pv-pylon` and the guest
+agent, and ran 4 threads of 5 ms bursts and 5 ms sleeps, with
+`park=kvm`, `initial_active_vcpus=1` and `max_cores=3`. The migrated VM
+(`vm_id` 1) always ran next to a second Pylon VM on the same host, and
+was migrated 40 s after it booted.
+
+| | Run | Result |
+|---|---|---|
+| V1 | One host, UNIX socket | The receive finished 0.22 s after `send-migration`. The destination registered as VM 1 at once and its extra vCPUs were parked again. In its first 5 s it parked 489 times cooperatively and 6 times by force, against 3,711 and 23 in the source's 40 s. |
+| V1 | One host, TCP | The same, in 0.14 s. |
+| V2 | One host, postcopy, UNIX socket | The same, in 0.02 s. |
+| V2 | `park=vmm` | Not run. |
+| V3 | One host, a destination that can't see `pylond`'s socket (its own mount namespace) | The receive failed with "Failed to connect to pylond: the socket doesn't exist", the source joined its `pylond` again within 10 ms, and its guest ran to the end. |
+| V4 | Downtime | Not measured. |
+| V5 | spark-2 to spark-1 and back, TCP | Each way succeeded, in 11.1 s and 9.6 s from `send-migration` to the source VMM's exit. Each `pylond` registered VM 1 as soon as the other host's source left, and parked its extra vCPUs. On spark-1, over 43 s, it parked 3,958 times cooperatively and 5 times by force; back on spark-2, 454 and 4 in its first 5 s. |
+
+- **`pv-pylon` keeps working after each move.** The destination hands
+  its `pylon-kick` `irqfd`s to `pylond` in its registration. In V5 the
+  guest's kick vectors each interrupted only their own vCPU, and none
+  was forwarded. Its 11,565 kicks equal what its two neighbours took
+  together (6,487 on spark-2 and 5,088 on spark-1, each competing only
+  while VM 1 was on its host).
+- **V3 waited 1 s before #177.** The failed destination left a session
+  it never had, and warned that the VM "didn't leave pylond within 1s".
+- **Both hosts' KVMs kept MIDR `0x410fd871`** (a Cortex-A725 boot CPU),
+  so the restore of implementation ID registers that #166 skips wasn't
+  exercised.
+- **x86_64 between hosts is untested**, as are `park=vmm` and V4.
