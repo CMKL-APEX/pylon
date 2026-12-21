@@ -724,9 +724,17 @@ impl PylonVmmState {
         let (report, outcome) = mpsc::channel();
         self.start_session(socket_path, Some(report))
             .map_err(Error::DaemonRegister)?;
-        outcome
-            .recv_timeout(REGISTER_WAIT_TIMEOUT)
-            .unwrap_or(Err(Error::DaemonNoAnswer(REGISTER_WAIT_TIMEOUT)))
+        match outcome.recv_timeout(REGISTER_WAIT_TIMEOUT) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => {
+                // The session thread reported the failure and ended: there is no session for
+                // the receive's error path to leave.
+                self.registered.store(false, Ordering::Release);
+                Err(e)
+            }
+            // The session thread may still be retrying: a leave stops it.
+            Err(_) => Err(Error::DaemonNoAnswer(REGISTER_WAIT_TIMEOUT)),
+        }
     }
 
     /// Ends the VM's `pylond` session and keeps it unregistered until `rejoin`, for a live
@@ -2847,6 +2855,10 @@ mod tests {
             Err(Error::DaemonConnect(_))
         ));
         assert!(!state.is_managed());
+        // No session to leave, so the receive's error path doesn't wait for one.
+        let start = Instant::now();
+        state.leave();
+        assert!(start.elapsed() < LEAVE_TIMEOUT);
 
         // A `pylond` that refuses the VM.
         let server = serve_one_registration(
@@ -2860,6 +2872,9 @@ mod tests {
             "{outcome:?}"
         );
         assert!(!state.is_managed());
+        let start = Instant::now();
+        state.leave();
+        assert!(start.elapsed() < LEAVE_TIMEOUT);
 
         // A `pylond` that holds the `vm_id` for a moment, as an older one does after the
         // source left, and then takes the VM.
