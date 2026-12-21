@@ -157,8 +157,10 @@ same host ([spec 13](https://github.com/CMKL-APEX/pylon/blob/main/spec/13-live-m
 
 ## Things to avoid
 
-- **Restoring or migrating to another host without testing it.** Both
-  work as on one host, but have only been tested on one.
+- **Restoring a snapshot on another host, or migrating between x86_64
+  hosts, without testing it.** Both should work as on one host. Live
+  migration has been tested between two aarch64 hosts (DGX Spark);
+  the rest only on one host.
 - **vCPU hotplug** (`ch-remote resize` with `--cpus`). The VMM refuses
   it for a VM with `--pylon`: `pylond` learns a VM's vCPUs once, at
   registration. Boot the VM with all its vCPUs (`--cpus boot=N`) and let

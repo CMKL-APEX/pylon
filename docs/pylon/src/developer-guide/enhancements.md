@@ -213,8 +213,9 @@ Still open:
 
 - **Most parks end by the 4 ms bound**, not by a wake
   ([#52](https://github.com/CMKL-APEX/pylon/issues/52)).
-- **Snapshot, restore and live migration between hosts** are untested;
-  on one host they work (specs 12 and 13).
+- **Snapshot and restore between hosts, and live migration between
+  x86_64 hosts,** are untested. On one host they work, and live
+  migration works between two aarch64 hosts (specs 12 and 13).
 
 ## Open questions
 
@@ -255,7 +256,7 @@ These are from spec 06 §10:
 |---|---|
 | Move the shared page into the `pylon-kick` BAR | Removes the fixed address (spec 06 §9, [#59](https://github.com/CMKL-APEX/pylon/issues/59)). |
 | Receive doorbell | A host-side producer for `host_rx_doorbell`, so packets wake a zero-core VM (K1, [#57](https://github.com/CMKL-APEX/pylon/issues/57)). |
-| Lifecycle | Snapshot and restore ([spec 12](https://github.com/CMKL-APEX/pylon/blob/main/spec/12-snapshot-restore.md)) and live migration ([spec 13](https://github.com/CMKL-APEX/pylon/blob/main/spec/13-live-migration.md)) work on one host; between hosts they are untested. |
+| Lifecycle | Snapshot and restore ([spec 12](https://github.com/CMKL-APEX/pylon/blob/main/spec/12-snapshot-restore.md)) and live migration ([spec 13](https://github.com/CMKL-APEX/pylon/blob/main/spec/13-live-migration.md)) work on one host, and live migration between two aarch64 hosts; the rest is untested between hosts. |
 | aarch64 | Done for the host side (spec 07, A-T0 to A-T7): a counter abstraction, `WFET`, the guest timer, the shared page's address in the aarch64 layout, an arm64 `scx_pylon` and CI. Real guests run end to end (A-T8, [#62](https://github.com/CMKL-APEX/pylon/issues/62)), and the kick device works on the GICv3 ITS with `pv-pylon` in an aarch64 guest (A-T9, [#63](https://github.com/CMKL-APEX/pylon/issues/63)). |
 | `scx_pylon` lookup | A thread-ID-to-CPU map, so `select_cpu` doesn't scan all 256 entries. |
 
