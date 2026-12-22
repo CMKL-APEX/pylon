@@ -621,17 +621,13 @@ impl MatrixEngine {
     /// Explicitly sets the `CoreState` of physical core `pcpu_id` (used for setup/testing).
     #[inline]
     /// Publishes parked vCPUs in `table`, the `scx_pylon` map, instead of heap memory.
-    #[must_use]
-    pub fn with_vm_vcpus(mut self, table: Arc<VmVcpusTable>) -> Self {
+    pub fn set_vm_vcpus(&mut self, table: Arc<VmVcpusTable>) {
         self.vm_vcpus = table;
-        self
     }
 
     /// Waits on `events` from `scx_pylon` in adaptive mode (spec 11 §3.6).
-    #[must_use]
-    pub fn with_engine_events(mut self, events: EngineEvents) -> Self {
+    pub fn set_engine_events(&mut self, events: EngineEvents) {
         self.engine_events = Some(events);
-        self
     }
 
     /// Sets how the engine waits between sweeps.
@@ -667,10 +663,8 @@ impl MatrixEngine {
     }
 
     /// Publishes the engine's counters in `counters`, for the metrics exporter.
-    #[must_use]
-    pub fn with_counters(mut self, counters: Arc<EngineCounters>) -> Self {
+    pub fn set_counters(&mut self, counters: Arc<EngineCounters>) {
         self.counters = counters;
-        self
     }
 
     /// The earliest time after the last sweep at which a sweep may act with no input changed:
@@ -707,10 +701,8 @@ impl MatrixEngine {
     }
 
     /// Writes to VMs' `eventfd`s under `watch`, which `run` binds to the engine thread.
-    #[must_use]
-    pub fn with_write_watch(mut self, watch: Arc<WriteWatch>) -> Self {
+    pub fn set_write_watch(&mut self, watch: Arc<WriteWatch>) {
         self.write_watch = Some(watch);
-        self
     }
 
     /// Runs `write`, a write to one of `vm`'s `eventfd`s, under the write watch if any.
