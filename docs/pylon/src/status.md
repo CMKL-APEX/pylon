@@ -1,9 +1,9 @@
 # Status and roadmap
 
 This page says what works in Pylon today, what doesn't, and what is
-planned. It reflects the `v0.0.12` release (see the [release
+planned. It reflects the `v0.0.13` release (see the [release
 notes](release-notes.md)). Open work is tracked as GitHub issues on the
-[`v0.0.13` milestone](https://github.com/CMKL-APEX/pylon/milestone/6).
+[`v0.0.14` milestone](https://github.com/CMKL-APEX/pylon/milestone/7).
 The detailed tracker is
 [`spec/05-implementation-status.md`](https://github.com/CMKL-APEX/pylon/blob/main/spec/05-implementation-status.md).
 
@@ -122,7 +122,8 @@ and fixed `scx_pylon` on large hosts and on 6.17 kernels.
 `v0.0.10` ([milestone](https://github.com/CMKL-APEX/pylon/milestone/3)) put `pylond` in a slice of its own on 6.17 kernels.
 `v0.0.11` ([milestone](https://github.com/CMKL-APEX/pylon/milestone/4)) added an opt-in adaptive engine that sleeps when idle ([#142](https://github.com/CMKL-APEX/pylon/issues/142)).
 `v0.0.12` ([milestone](https://github.com/CMKL-APEX/pylon/milestone/5)) added snapshot and restore of Pylon VMs ([spec 12](https://github.com/CMKL-APEX/pylon/blob/main/spec/12-snapshot-restore.md)).
-The next release is `v0.0.13` ([milestone](https://github.com/CMKL-APEX/pylon/milestone/6)):
+`v0.0.13` ([milestone](https://github.com/CMKL-APEX/pylon/milestone/6)) added live migration of Pylon VMs ([spec 13](https://github.com/CMKL-APEX/pylon/blob/main/spec/13-live-migration.md)) and the kick path on aarch64.
+The next release is `v0.0.14` ([milestone](https://github.com/CMKL-APEX/pylon/milestone/7)):
 
 | Work | Issues |
 |---|---|
