@@ -1086,6 +1086,7 @@ mod tests {
     use std::future::pending;
     use std::process::{Command, id as process_id};
     use std::sync::Mutex;
+    use std::thread;
 
     use super::*;
     use crate::tests::{TestVmRig, build_test_vm};
@@ -1257,7 +1258,7 @@ mod tests {
         assert!(resp.session);
         assert_eq!(registered.load().len(), 1);
         drop(vmm);
-        assert!(registered.load()[0].session_closed());
+        wait_for_session_close(&registered);
         assert_eq!(ControlPlane::remove_exited_vms(&registered), 1);
         assert!(registered.load().is_empty());
     }
@@ -1282,10 +1283,21 @@ mod tests {
         );
 
         drop(source);
+        wait_for_session_close(&snapshot);
         let (resp, _destination) = register_into(&rig, &snapshot).await;
         assert!(resp.accepted, "{}", resp.message);
         assert_eq!(snapshot.load().len(), 1);
         assert!(!snapshot.load()[0].session_closed());
+    }
+
+    /// Waits for the only registered VM's session to read as closed. A child that another test
+    /// spawns holds a copy of the VMM's end until it execs, so a close takes effect only then.
+    fn wait_for_session_close(snapshot: &VmSnapshot) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !snapshot.load()[0].session_closed() {
+            assert!(Instant::now() < deadline, "The session did not close");
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// Registers `rig`'s VM into `snapshot` and returns the reply and the VMM's end of the

@@ -432,9 +432,11 @@ fn test_e2e_full_stack_multi_vm_scale_out_and_cooperative_revocation() {
             Some(pcpu),
             "scx_pylon BPF map did not contain VM 101 vCPU {vcpu_idx} TID {tid}"
         );
-        assert!(
-            vm1.work_counters[vcpu_idx].load(Ordering::Relaxed) > 0,
-            "VM 101 vCPU {vcpu_idx} did not execute work after waking"
+        // A vCPU thread marks itself running before its first piece of work.
+        wait_until(
+            Duration::from_secs(3),
+            || vm1.work_counters[vcpu_idx].load(Ordering::Relaxed) > 0,
+            &format!("VM 101 vCPU {vcpu_idx} to execute work after waking"),
         );
     }
 
