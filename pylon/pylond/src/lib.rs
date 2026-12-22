@@ -3352,8 +3352,8 @@ mod tests {
         let snapshot: Arc<VmSnapshot> = Arc::new(ArcSwap::from_pointee(Vec::new()));
         let pcpu_owners = Arc::new(PcpuOwnerTable::new_in_memory());
         let vm_vcpus = Arc::new(VmVcpusTable::new_in_memory());
-        let mut engine = test_engine(Arc::clone(&snapshot), Arc::clone(&pcpu_owners), &[6])
-            .with_vm_vcpus(Arc::clone(&vm_vcpus));
+        let mut engine = test_engine(Arc::clone(&snapshot), Arc::clone(&pcpu_owners), &[6]);
+        engine.set_vm_vcpus(Arc::clone(&vm_vcpus));
 
         // VM 70 parks inside KVM; VM 71 parks in the VMM. All their vCPUs start PARKED.
         let mut kvm = build_test_vm(70, 3, 0, 3, 1);
@@ -3438,8 +3438,8 @@ mod tests {
         let snapshot: Arc<VmSnapshot> = Arc::new(ArcSwap::from_pointee(Vec::new()));
         let pcpu_owners = Arc::new(PcpuOwnerTable::new_in_memory());
         let vm_vcpus = Arc::new(VmVcpusTable::new_in_memory());
-        let mut engine = test_engine(Arc::clone(&snapshot), Arc::clone(&pcpu_owners), &[6])
-            .with_vm_vcpus(Arc::clone(&vm_vcpus));
+        let mut engine = test_engine(Arc::clone(&snapshot), Arc::clone(&pcpu_owners), &[6]);
+        engine.set_vm_vcpus(Arc::clone(&vm_vcpus));
 
         let mut rig = build_test_vm(80, 4, 0, 4, 1);
         let handle = parks_in_kvm(&mut rig);
@@ -3483,8 +3483,8 @@ mod tests {
         let snapshot: Arc<VmSnapshot> = Arc::new(ArcSwap::from_pointee(Vec::new()));
         let pcpu_owners = Arc::new(PcpuOwnerTable::new_in_memory());
         let vm_vcpus = Arc::new(VmVcpusTable::new_in_memory());
-        let mut engine = test_engine(Arc::clone(&snapshot), Arc::clone(&pcpu_owners), &[6, 7])
-            .with_vm_vcpus(Arc::clone(&vm_vcpus));
+        let mut engine = test_engine(Arc::clone(&snapshot), Arc::clone(&pcpu_owners), &[6, 7]);
+        engine.set_vm_vcpus(Arc::clone(&vm_vcpus));
 
         // A busy donor that always wants both cores.
         let donor = build_test_vm(60, 2, 0, 2, 1);
@@ -3586,8 +3586,8 @@ mod tests {
         let snapshot: Arc<VmSnapshot> = Arc::new(ArcSwap::from_pointee(Vec::new()));
         let pcpu_owners = Arc::new(PcpuOwnerTable::new_in_memory());
         let vm_vcpus = Arc::new(VmVcpusTable::new_in_memory());
-        let mut engine = test_engine(Arc::clone(&snapshot), Arc::clone(&pcpu_owners), &[6, 7])
-            .with_vm_vcpus(Arc::clone(&vm_vcpus));
+        let mut engine = test_engine(Arc::clone(&snapshot), Arc::clone(&pcpu_owners), &[6, 7]);
+        engine.set_vm_vcpus(Arc::clone(&vm_vcpus));
 
         // The guest reports no runnable threads after the first core, so only wakes show
         // demand.
@@ -3632,8 +3632,8 @@ mod tests {
         let snapshot: Arc<VmSnapshot> = Arc::new(ArcSwap::from_pointee(Vec::new()));
         let pcpu_owners = Arc::new(PcpuOwnerTable::new_in_memory());
         let vm_vcpus = Arc::new(VmVcpusTable::new_in_memory());
-        let mut engine = test_engine(Arc::clone(&snapshot), Arc::clone(&pcpu_owners), &[6, 7])
-            .with_vm_vcpus(Arc::clone(&vm_vcpus));
+        let mut engine = test_engine(Arc::clone(&snapshot), Arc::clone(&pcpu_owners), &[6, 7]);
+        engine.set_vm_vcpus(Arc::clone(&vm_vcpus));
 
         let mut rig = build_test_vm(81, 4, 1, 4, 1);
         let handle = parks_in_kvm(&mut rig);
@@ -3687,8 +3687,8 @@ mod tests {
         let snapshot: Arc<VmSnapshot> = Arc::new(ArcSwap::from_pointee(Vec::new()));
         let pcpu_owners = Arc::new(PcpuOwnerTable::new_in_memory());
         let vm_vcpus = Arc::new(VmVcpusTable::new_in_memory());
-        let mut engine = test_engine(Arc::clone(&snapshot), Arc::clone(&pcpu_owners), &[6, 7])
-            .with_vm_vcpus(Arc::clone(&vm_vcpus));
+        let mut engine = test_engine(Arc::clone(&snapshot), Arc::clone(&pcpu_owners), &[6, 7]);
+        engine.set_vm_vcpus(Arc::clone(&vm_vcpus));
 
         let mut rig = build_test_vm(81, 4, 1, 4, 1);
         let handle = parks_in_kvm(&mut rig);

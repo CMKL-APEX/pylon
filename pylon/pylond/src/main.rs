@@ -462,15 +462,15 @@ fn main() -> Result<()> {
     let engine_thread = thread::Builder::new()
         .name("pylond-engine".to_owned())
         .spawn(move || {
-            let mut engine = MatrixEngine::new(engine_snapshot, engine_owners, &tenant_pcpus)
-                .with_vm_vcpus(vm_vcpus)
-                .with_write_watch(write_watch)
-                .with_counters(engine_counters);
+            let mut engine = MatrixEngine::new(engine_snapshot, engine_owners, &tenant_pcpus);
+            engine.set_vm_vcpus(vm_vcpus);
+            engine.set_write_watch(write_watch);
+            engine.set_counters(engine_counters);
             engine.set_engine_cpu(engine_cpu);
             engine.set_revocation_timing(revoke_grace_us, force_handoff_us);
             engine.set_mode(engine_mode);
             if let Some(events) = engine_events {
-                engine = engine.with_engine_events(events);
+                engine.set_engine_events(events);
             }
             if let Some(tsc_khz) = host_tsc_khz {
                 engine.set_host_tsc_khz(tsc_khz);
