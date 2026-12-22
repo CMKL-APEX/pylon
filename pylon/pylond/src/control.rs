@@ -794,8 +794,7 @@ fn send_some_with_fds(sock_fd: RawFd, payload: &[u8], fds: &[RawFd]) -> io::Resu
             (*cmsg).cmsg_level = libc::SOL_SOCKET;
             (*cmsg).cmsg_type = libc::SCM_RIGHTS;
             (*cmsg).cmsg_len = libc::CMSG_LEN(fd_bytes as u32) as usize;
-            let data_ptr = libc::CMSG_DATA(cmsg).cast::<RawFd>();
-            copy_nonoverlapping(fds.as_ptr(), data_ptr, fds.len());
+            copy_nonoverlapping(fds.as_ptr().cast::<u8>(), libc::CMSG_DATA(cmsg), fd_bytes);
         }
     }
 
@@ -849,12 +848,18 @@ pub fn recv_msg_with_fds(sock_fd: RawFd) -> io::Result<(Vec<u8>, Vec<OwnedFd>)> 
         let mut cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
         while !cmsg.is_null() {
             if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
-                let data_ptr = libc::CMSG_DATA(cmsg).cast::<RawFd>();
+                let data_ptr = libc::CMSG_DATA(cmsg);
                 let base_len = libc::CMSG_LEN(0) as usize;
                 let data_bytes = (*cmsg).cmsg_len.saturating_sub(base_len);
                 let fd_count = data_bytes / size_of::<RawFd>();
                 for idx in 0..fd_count {
-                    let raw_fd = data_ptr.add(idx).read_unaligned();
+                    let mut raw_fd = [0u8; size_of::<RawFd>()];
+                    copy_nonoverlapping(
+                        data_ptr.add(idx * raw_fd.len()),
+                        raw_fd.as_mut_ptr(),
+                        raw_fd.len(),
+                    );
+                    let raw_fd = RawFd::from_ne_bytes(raw_fd);
                     received_fds.push(OwnedFd::from_raw_fd(raw_fd));
                 }
             }
