@@ -9,7 +9,7 @@ and
 (both drafts). Progress is tracked in
 [`spec/05-implementation-status.md`](https://github.com/CMKL-APEX/pylon/blob/main/spec/05-implementation-status.md)
 as tracks 4, 5 and 7. Open work is tracked as GitHub issues on the
-[`v0.0.13` milestone and later ones](https://github.com/CMKL-APEX/pylon/milestones).
+[`v0.0.14` milestone and later ones](https://github.com/CMKL-APEX/pylon/milestones).
 
 ## Problems in the original revocation path
 
@@ -215,7 +215,11 @@ Still open:
   ([#52](https://github.com/CMKL-APEX/pylon/issues/52)).
 - **Snapshot and restore between hosts, and live migration between
   x86_64 hosts,** are untested. On one host they work, and live
-  migration works between two aarch64 hosts (specs 12 and 13).
+  migration works between two aarch64 hosts (specs 12 and 13). On
+  x86_64, live migration with `park=kvm` is untested: the test host's
+  kernel lacks the `sched_ext` core scheduling fixes
+  ([#15](https://github.com/CMKL-APEX/pylon/issues/15)) and runs a
+  VM with core scheduling.
 
 ## Open questions
 

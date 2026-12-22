@@ -1,5 +1,88 @@
 # Release notes
 
+## v0.0.13
+
+Lets a VM with `--pylon` be live-migrated, makes the `pv-pylon` guest
+module work on aarch64 hosts, and syncs with upstream Cloud
+Hypervisor's `main` after v55.0.
+
+### Changes since v0.0.12
+
+- **Live migration of Pylon VMs** ([spec
+  13](https://github.com/CMKL-APEX/pylon/blob/main/spec/13-live-migration.md),
+  [#61](https://github.com/CMKL-APEX/pylon/issues/61); [#172](https://github.com/CMKL-APEX/pylon/pull/172) to [#175](https://github.com/CMKL-APEX/pylon/pull/175), [#177](https://github.com/CMKL-APEX/pylon/pull/177)). Before, both ends
+  refused a VM with `--pylon`. Now:
+  - **the source leaves its `pylond`** just before it sends the VM's
+    state, while the VM is paused, so `pylond` takes its cores back and
+    frees its `vm_id`;
+  - **the destination registers with the `pylond` at the VM's socket
+    path**, under the same `vm_id`, once the state has arrived, and
+    `pylond` parks its extra vCPUs again;
+  - **a destination that can't register fails the migration**, and the
+    source resumes and registers again;
+  - **on x86_64, both hosts need the same TSC rate.** A vCPU whose rate
+    differs from the host's by more than 250 ppm is refused, on a
+    snapshot restore too;
+  - **`pylond` frees a `vm_id` as soon as its session closes**, instead
+    of at its next prune.
+
+  On two DGX Spark hosts (aarch64), a 1 GiB guest moved from one to the
+  other and back in about 10 s each way over TCP, and `pv-pylon` kept
+  parking cooperatively after each move. On a bare-metal AMD EPYC host,
+  a 2 GiB guest with `park=vmm` was down for 11 ms, against 8 ms
+  without `--pylon`. See [Live
+  migration](user-guide/pylon-vms.md#live-migration).
+- **`pv-pylon` works on aarch64 hosts** ([#63](https://github.com/CMKL-APEX/pylon/issues/63), [#167](https://github.com/CMKL-APEX/pylon/pull/167)).
+  `pylon-kick`'s MSI-X vectors reach the guest through the GICv3 ITS,
+  one per vCPU. On a DGX Spark with a 200 µs grace, 92–95% of parks were
+  cooperative, with a median request-to-park time of 32 µs or less.
+- **`pylond` writes `pylon-kick`'s own `irqfd`s** ([#170](https://github.com/CMKL-APEX/pylon/pull/170)).
+  Upstream removed the interrupt hooks `pylon-kick` used to route kicks
+  to KVM. The VMM now hands `pylond` the device's MSI-X `irqfd`s with a
+  new control socket request, `kicks`, and again after a reboot or a
+  restore, so KVM still injects a kick from `pylond`'s write. See the
+  [control socket reference](reference/control-socket.md).
+- **aarch64 restores skip the implementation ID registers**
+  ([#166](https://github.com/CMKL-APEX/pylon/pull/166)). KVM keeps MIDR_EL1, REVIDR_EL1 and AIDR_EL1 at its boot
+  CPU's values and refuses others, so a restore or a migration to a
+  host that booted on another core type of the same chip failed with
+  `EINVAL`. The saved state still carries them.
+- **Synced with upstream Cloud Hypervisor's `main`** after v55.0, up to
+  `cd8bc0e18` ([#170](https://github.com/CMKL-APEX/pylon/pull/170), [#171](https://github.com/CMKL-APEX/pylon/pull/171)): 904 commits. The minimum Rust
+  version is now 1.96.0. The VMM keeps upstream's version number,
+  now 56.0.0.
+- **`hypervisor` pulls in `arc-swap` only for MSHV on x86_64**
+  ([#176](https://github.com/CMKL-APEX/pylon/pull/176)), which removes a build warning everywhere else.
+
+### Compatibility
+
+The shared-page ABI version, the host page version and the `--pylon`
+options are unchanged, so v0.0.12's guest agent and `pv-pylon` work
+with this release.
+
+- **Upgrade `pylond` and the VMM together.** A v0.0.12 `pylond` drops
+  this VMM's `kicks` request: the VMM warns, no kick reaches the guest,
+  and every revocation of its VMs is forced.
+- **Live migration needs this release's VMM at both ends.** An older
+  VMM refuses to send or receive a VM with `--pylon`. An older `pylond`
+  works at either end; on one host the destination waits up to a
+  second for it to free the `vm_id`.
+- **Building needs Rust 1.96.0** or later.
+
+### Known limits added
+
+- **Live migration on x86_64 has been tested with `park=vmm` only**, on
+  one host. `park=kvm` couldn't run on the test host, whose kernel
+  lacks the `sched_ext` core scheduling fixes ([#15](https://github.com/CMKL-APEX/pylon/issues/15)) and which runs
+  a VM with core scheduling. No migration between two x86_64 hosts has
+  been run.
+- **A migrated VM starts with no cores** at the destination, as a
+  restored VM does, and its source's cores are freed when it leaves.
+- **Snapshot restore on another host is untested.**
+
+The known limits of v0.0.12, v0.0.11, v0.0.9 and v0.0.8 below still
+apply, except that live migration is no longer refused.
+
 ## v0.0.12
 
 Lets a VM with `--pylon` be paused, snapshotted and restored, which

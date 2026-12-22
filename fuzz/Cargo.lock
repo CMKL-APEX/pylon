@@ -770,7 +770,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-abi"
-version = "0.0.13-dev"
+version = "0.0.13"
 
 [[package]]
 name = "quote"

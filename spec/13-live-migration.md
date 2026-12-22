@@ -218,6 +218,8 @@ No change. The ABI version stays 3.
 
 ## 9. Result (2026-12-22)
 
+### 9.1 aarch64: two DGX Spark hosts
+
 **Setup:** two NVIDIA DGX Spark hosts (GB10, aarch64), spark-1 on
 Linux 7.0.0-1019-nvidia and spark-2 on 7.0.0-1024-nvidia, on one LAN,
 running `main` at `a1d00ba5f`. On each host `pylond` managed CPUs 5–7
@@ -250,4 +252,32 @@ was migrated 40 s after it booted.
 - **Both hosts' KVMs kept MIDR `0x410fd871`** (a Cortex-A725 boot CPU),
   so the restore of implementation ID registers that #166 skips wasn't
   exercised.
-- **x86_64 between hosts is untested**, as are `park=vmm` and V4.
+- **Not run on aarch64:** `park=vmm` and V4.
+
+### 9.2 x86_64: one AMD EPYC host
+
+**Setup:** the bare-metal AMD EPYC 7282 host of spec 12 §9 (16 cores),
+Linux 7.0.0-44-generic, counter rate 2,799,971 kHz, running `main` at
+`d124654cd` (with #177). `pylond` managed CPUs 2–4, with its engine on
+CPU 5 and `--revoke-grace-us 200`. Two 4-vCPU, 2 GiB VMs (10, migrated,
+and 11), with `initial_active_vcpus=1`, `min_cores=1` and
+`max_cores=3`, loaded `pv-pylon` and the guest agent and ran `pipes` on
+4 threads. A 24-vCPU VM without `--pylon` ran on the host throughout.
+Migrations were precopy over TCP to `127.0.0.1`.
+
+| | Run | Result |
+|---|---|---|
+| V1, V2 | `park=kvm` | Not run. `pylond` refused to attach `scx_pylon` because a vCPU of the other VM has a core scheduling cookie and the kernel lacks the `sched_ext` core scheduling fixes (#15). |
+| V2 | `park=vmm` | `send-migration` finished in 1.7 s with 11 ms of downtime. The destination registered as VM 10 with no refusal and its extra vCPUs were parked again. It parked 268 times cooperatively and once by force in its first 5 s, and 3,524 and once by 70 s, against 0 and 16 before. |
+| V2 | Postcopy | Not run. |
+| V3 | A destination whose `pylond` socket was moved away | The receive failed with "Failed to connect to pylond: the socket doesn't exist", in about 4 s, and the source kept running. It registered again once the socket was back. |
+| V4 | Downtime, 2 GiB | 11 ms over 1.7 s for VM 10, against 8 ms over 0.9 s for the same VM without `--pylon`. |
+| §3.5 | Counter rate | The same-host migration passed the check. A refusal needs a second host with another rate. |
+
+- **The migrated guest's driver kept working.** It ended with 3,720
+  kicks, 3,718 parks and 1 forwarded kick; its kick vectors almost all
+  interrupted their own vCPU.
+- **Both guests logged soft lockups**, the `park=vmm` IPI stall of spec
+  08 §1, which the migration doesn't cause: the migrated guest's load
+  kept progressing.
+- **Not run on x86_64:** `park=kvm`, postcopy and V5.
