@@ -211,8 +211,9 @@ rejects such a VM (spec 08 §2). How it works:
 
 Still open:
 
-- **Most parks end by the 4 ms bound**, not by a wake
-  ([#52](https://github.com/CMKL-APEX/pylon/issues/52)).
+- **What ends a park on x86_64** isn't known
+  ([#52](https://github.com/CMKL-APEX/pylon/issues/52)). On aarch64 an
+  interrupt ends over 99% of them, not the 4 ms bound (spec 08 §7.7).
 - **Snapshot and restore between hosts, and live migration between
   x86_64 hosts,** are untested. On one host they work, and live
   migration works between two aarch64 hosts (specs 12 and 13). On

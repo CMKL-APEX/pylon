@@ -127,7 +127,7 @@ The next release is `v0.0.14` ([milestone](https://github.com/CMKL-APEX/pylon/mi
 
 | Work | Issues |
 |---|---|
-| End more parks by a wake than by the bound. | [#52](https://github.com/CMKL-APEX/pylon/issues/52) |
+| Measure what ends parks on x86_64; cut the wake-latency tail that remains. | [#52](https://github.com/CMKL-APEX/pylon/issues/52) |
 | Report critical sections from the guest. | [#56](https://github.com/CMKL-APEX/pylon/issues/56) |
 | Scale to zero on network traffic. | [#57](https://github.com/CMKL-APEX/pylon/issues/57) |
 | Move the shared page into a PCI BAR; get a PCI ID. | [#59](https://github.com/CMKL-APEX/pylon/issues/59), [#64](https://github.com/CMKL-APEX/pylon/issues/64) |
