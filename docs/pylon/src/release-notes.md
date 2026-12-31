@@ -30,7 +30,8 @@ Hypervisor's `main` after v55.0.
   other and back in about 10 s each way over TCP, and `pv-pylon` kept
   parking cooperatively after each move. On a bare-metal AMD EPYC host,
   a 2 GiB guest with `park=vmm` was down for 11 ms, against 8 ms
-  without `--pylon`. See [Live
+  without `--pylon`, in one run of each; the `park=vmm` guest was
+  stalled at the time, so this is only a rough comparison. See [Live
   migration](user-guide/pylon-vms.md#live-migration).
 - **`pv-pylon` works on aarch64 hosts** ([#63](https://github.com/CMKL-APEX/pylon/issues/63), [#167](https://github.com/CMKL-APEX/pylon/pull/167)).
   `pylon-kick`'s MSI-X vectors reach the guest through the GICv3 ITS,
@@ -72,7 +73,9 @@ with this release.
 ### Known limits added
 
 - **Live migration on x86_64 has been tested with `park=vmm` only**, on
-  one host. `park=kvm` couldn't run on the test host, whose kernel
+  one host. That guest was stalled before and after it moved, so a
+  guest's health after a migration is unconfirmed on x86_64.
+  `park=kvm` couldn't run on the test host, whose kernel
   lacks the `sched_ext` core scheduling fixes ([#15](https://github.com/CMKL-APEX/pylon/issues/15)) and which runs
   a VM with core scheduling. No migration between two x86_64 hosts has
   been run.
