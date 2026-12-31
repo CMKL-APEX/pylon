@@ -274,10 +274,18 @@ Migrations were precopy over TCP to `127.0.0.1`.
 | V4 | Downtime, 2 GiB | 11 ms over 1.7 s for VM 10, against 8 ms over 0.9 s for the same VM without `--pylon`. |
 | §3.5 | Counter rate | The same-host migration passed the check. A refusal needs a second host with another rate. |
 
-- **The migrated guest's driver kept working.** It ended with 3,720
-  kicks, 3,718 parks and 1 forwarded kick; its kick vectors almost all
-  interrupted their own vCPU.
-- **Both guests logged soft lockups**, the `park=vmm` IPI stall of spec
-  08 §1, which the migration doesn't cause: the migrated guest's load
-  kept progressing.
+- **The run doesn't show a healthy guest after a migration.** VM 10's
+  load had started but printed no report before the migration, and none
+  in the 70 s after it; `pv-pylon` had counted 1 kick by then. The
+  reports for that time came out later, and show almost no work done
+  from the load's 10th to its 70th second.
+- **The guest recovered around V3**, when it left `pylond` for 5 s and
+  so ran with no vCPU parked, which is probably what freed it. From
+  then on its load progressed, and `pv-pylon` counted 3,720 kicks,
+  3,718 parks and 1 forwarded kick.
+- **Both guests logged soft lockups**, VM 11 without ever migrating.
+  This fits the `park=vmm` IPI stall of spec 08 §1. Guest health needs
+  a `park=kvm` run.
+- **V4 is one run of each VM**, and VM 10's guest was stalled during
+  its own, so it may have dirtied less memory than a working guest.
 - **Not run on x86_64:** `park=kvm`, postcopy and V5.
