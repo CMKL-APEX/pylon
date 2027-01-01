@@ -155,6 +155,10 @@ same host ([spec 13](https://github.com/CMKL-APEX/pylon/blob/main/spec/13-live-m
   refuses a vCPU whose TSC rate differs from its own by more than 250
   ppm, because `pylond` couldn't place the guest's timer deadlines.
   Restoring a snapshot on such a host is refused the same way.
+- **Prefer precopy for a guest that depends on huge pages.** Postcopy
+  leaves most of the guest's memory in small pages at the destination:
+  in one test, loads ran 10–15% slower afterwards, with or without
+  `--pylon`.
 
 ## Things to avoid
 

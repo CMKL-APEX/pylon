@@ -222,10 +222,10 @@ Still open:
 - **Snapshot and restore between hosts, and live migration between
   x86_64 hosts,** are untested. On one host they work, and live
   migration works between two aarch64 hosts (specs 12 and 13). On
-  x86_64, live migration with `park=kvm` is untested: the test host's
-  kernel lacks the `sched_ext` core scheduling fixes
-  ([#15](https://github.com/CMKL-APEX/pylon/issues/15)) and runs a
-  VM with core scheduling.
+  x86_64, live migration with `park=kvm` works in a nested VM but is
+  untested on bare metal: the test host's kernel lacks the `sched_ext`
+  core scheduling fixes ([#15](https://github.com/CMKL-APEX/pylon/issues/15))
+  and runs a VM with core scheduling.
 
 ## Open questions
 
