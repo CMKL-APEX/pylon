@@ -13,9 +13,9 @@
 //! [`MigrationWorkerSpawnError`].
 
 use std::fmt::{self, Debug, Formatter};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::{io, thread};
 
@@ -45,9 +45,44 @@ impl Debug for MigrationWorkerSpawnError {
     }
 }
 
+/// Settles whether a migration was cancelled before the point of no return.
+#[derive(Default)]
+pub(crate) struct MigrationCancellation {
+    requested: Arc<AtomicBool>,
+    /// Whether the migration passed the point of no return. Held while `requested` is set or
+    /// checked for the last time, so that an accepted request is never missed.
+    committed: Mutex<bool>,
+}
+
+impl MigrationCancellation {
+    /// The flag that the memory transfer polls.
+    pub(crate) fn requested(&self) -> &Arc<AtomicBool> {
+        &self.requested
+    }
+
+    /// Requests the cancellation. Returns `false` if it is too late.
+    fn request(&self) -> bool {
+        let committed = self.committed.lock().unwrap();
+        if !*committed {
+            self.requested.store(true, Ordering::Release);
+        }
+        !*committed
+    }
+
+    /// Passes the point of no return, unless a cancellation was requested.
+    pub(crate) fn commit(&self) -> Result<(), MigratableError> {
+        let mut committed = self.committed.lock().unwrap();
+        if self.requested.load(Ordering::Acquire) {
+            return Err(MigratableError::Cancelled);
+        }
+        *committed = true;
+        Ok(())
+    }
+}
+
 pub(crate) struct MigrationWorkerHandle {
     handle: Option<JoinHandle<MigrationWorkerResult>>,
-    cancel_migration: Arc<AtomicBool>,
+    cancellation: Arc<MigrationCancellation>,
 }
 
 impl MigrationWorkerHandle {
@@ -59,8 +94,9 @@ impl MigrationWorkerHandle {
             .expect("should join migration worker gracefully")
     }
 
-    pub(crate) fn try_cancel_migration(&self) {
-        self.cancel_migration.store(true, Ordering::Release);
+    /// Returns `false` if it is too late to cancel the migration.
+    pub(crate) fn try_cancel_migration(&self) -> bool {
+        self.cancellation.request()
     }
 }
 
@@ -88,7 +124,7 @@ pub(crate) struct MigrationWorker {
     initial_vm_state: VmState,
     seccomp_filters: MigrationSeccompFilters,
     vm_moved_to_destination: bool,
-    cancel_migration: Arc<AtomicBool>,
+    cancellation: Arc<MigrationCancellation>,
 }
 
 impl MigrationWorker {
@@ -116,7 +152,7 @@ impl MigrationWorker {
                     self.initial_vm_state,
                     &self.seccomp_filters,
                     &mut self.vm_moved_to_destination,
-                    &self.cancel_migration,
+                    &self.cancellation,
                 )
             })
             .inspect(|_| {
@@ -154,7 +190,7 @@ impl MigrationWorker {
         initial_vm_state: VmState,
         seccomp_filters: MigrationSeccompFilters,
     ) -> Result<MigrationWorkerHandle, MigrationWorkerSpawnError> {
-        let cancel_migration = Arc::new(AtomicBool::new(false));
+        let cancellation = Arc::new(MigrationCancellation::default());
 
         let (vm_sender, vm_receiver) = mpsc::sync_channel(0);
         let worker = MigrationWorker {
@@ -164,7 +200,7 @@ impl MigrationWorker {
             initial_vm_state,
             seccomp_filters,
             vm_moved_to_destination: false,
-            cancel_migration: Arc::clone(&cancel_migration),
+            cancellation: Arc::clone(&cancellation),
         };
 
         let inner_handle = match thread::Builder::new()
@@ -184,7 +220,7 @@ impl MigrationWorker {
 
         Ok(MigrationWorkerHandle {
             handle: Some(inner_handle),
-            cancel_migration,
+            cancellation,
         })
     }
 }
@@ -203,4 +239,28 @@ pub(crate) struct MigrationWorkerResult {
     pub initial_vm_state: VmState,
     pub config: VmSendMigrationData,
     pub vm_moved_to_destination: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::assert_matches;
+
+    use super::*;
+
+    #[test]
+    fn test_cancellation_before_commit() {
+        let cancellation = MigrationCancellation::default();
+        assert!(cancellation.request());
+        assert!(cancellation.requested().load(Ordering::Acquire));
+        assert_matches!(cancellation.commit(), Err(MigratableError::Cancelled));
+        assert!(cancellation.request());
+    }
+
+    #[test]
+    fn test_cancellation_after_commit() {
+        let cancellation = MigrationCancellation::default();
+        cancellation.commit().unwrap();
+        assert!(!cancellation.request());
+        assert!(!cancellation.requested().load(Ordering::Acquire));
+    }
 }

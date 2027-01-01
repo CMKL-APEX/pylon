@@ -659,6 +659,12 @@ mod tests {
             ))),
             StatusCode::Conflict
         );
+        assert_eq!(
+            api_error_status_code(&ApiError::VmCancelMigration(MigratableError::Conflict(
+                MigrationConflictError::TooLateToCancel.into()
+            ))),
+            StatusCode::Conflict
+        );
     }
 
     #[test]

@@ -618,16 +618,18 @@ paths:
     put:
       summary: Cancel an ongoing VM migration
       description: >
-        Requests the cancellation of an ongoing migration on a best effort
-        basis. A successful response only indicates that the request was
-        accepted, not that the migration was actually cancelled: The migration
-        may have progressed too far to be stopped. The actual outcome must be
-        observed externally via the event monitor.
+        Requests the cancellation of an ongoing migration. A successful
+        response means that the migration won't complete, but not that it has
+        stopped yet: its end must be observed externally via the event monitor.
+        The request is refused once the source is about to hand the VM over,
+        because the destination may then already run it.
       responses:
         204:
-          description: The cancellation request was successfully submitted.
+          description: The cancellation request was accepted.
+        409:
+          description: There is no ongoing migration, or it is too late to cancel it.
         500:
-          description: The cancellation request could not be submitted because there is no ongoing migration.
+          description: The cancellation request could not be submitted.
 
 components:
   schemas:

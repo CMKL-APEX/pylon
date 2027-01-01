@@ -18,6 +18,15 @@ second VM's VMM logs the rejection too, and the VM runs unmanaged. Only
 the source of a failed live migration tries again by itself, every 5
 seconds, until the destination's VMM lets go of the `vm_id`.
 
+## A live migration hangs and can't be cancelled
+
+`ch-remote cancel-migration` fails with *It is too late to cancel the
+migration*, and the source's VM stays paused. The source has handed the
+VM over and waits for the destination's VMM. If that VMM hangs, kill it:
+the migration fails and the VM resumes on the source, except with
+`memory_mode=postcopy`, where the VM may be lost. See [Cancelling a
+Migration](https://github.com/CMKL-APEX/pylon/blob/main/docs/live_migration.md#cancelling-a-migration).
+
 ## Parked vCPUs never wake
 
 `pylond` wakes a parked vCPU only when its VM reports demand above the

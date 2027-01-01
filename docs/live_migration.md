@@ -392,6 +392,18 @@ If migration fails before the VM is transferred to the destination, Cloud
 Hypervisor makes every possible effort to resume the VM on the source and keep
 it usable.
 
+## Cancelling a Migration
+
+`ch-remote cancel-migration` on the source cancels an ongoing migration. If it
+succeeds, the migration won't complete and the VM stays on the source.
+
+It fails with *It is too late to cancel the migration* once the source is about
+to hand the VM over. The source then waits for the destination's answer without
+a timeout, with its VM paused, because the destination may already run the VM.
+If the destination's VMM hangs at that point, kill it. This ends the migration,
+and with precopy or `memory_mode=memfds` the VM resumes on the source. Don't
+only cut the connection: the source's VM would resume while the destination may
+still run its copy.
 
 ## Version Compatibility
 
