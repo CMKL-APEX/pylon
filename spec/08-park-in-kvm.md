@@ -928,8 +928,8 @@ meanwhile. The host was itself a VM (x86_64, Linux 7.3, nested KVM) with
   nearly always without a core. It held one in under 1% of the
   samples; the test doesn't record why.
 - **With `park=vmm`, VM 2 is unreachable** while it has no core. It
-  doesn't even answer ARP. Only this park still needs a producer for the
-  doorbell.
+  doesn't even answer ARP. Only this park would need a producer for the
+  doorbell, and none is planned.
 - **Not tested:** bare metal, aarch64, a host without `scx_pylon`,
   vhost-user and passthrough devices, and throughput.
 

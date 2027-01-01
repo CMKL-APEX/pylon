@@ -94,8 +94,8 @@ But:
   KVM fires the timer itself, and an arriving packet wakes the VM too: a
   VM with no core answered every ping ([spec 08](https://github.com/CMKL-APEX/pylon/blob/main/spec/08-park-in-kvm.md)
   §7.8). With `park=vmm`, packets don't wake a VM with no core, and its
-  network goes silent: nothing on the host feeds the receive doorbell
-  ([#57](https://github.com/CMKL-APEX/pylon/issues/57)).
+  network goes silent: nothing on the host feeds the receive doorbell.
+  That isn't planned ([#57](https://github.com/CMKL-APEX/pylon/issues/57)).
 - **Critical sections.** Nothing writes `in_critical_section`, so donor
   selection can't avoid lock holders. This isn't planned: on aarch64,
   parking far fewer vCPUs inside critical sections gave no measurable
@@ -133,7 +133,6 @@ The next release is `v0.0.14` ([milestone](https://github.com/CMKL-APEX/pylon/mi
 | Work | Issues |
 |---|---|
 | Measure what ends parks on x86_64; cut the wake-latency tail that remains. | [#52](https://github.com/CMKL-APEX/pylon/issues/52) |
-| Scale to zero on network traffic with `park=vmm` (`park=kvm` does it already). | [#57](https://github.com/CMKL-APEX/pylon/issues/57) |
 | Move the shared page into a PCI BAR; get a PCI ID. | [#59](https://github.com/CMKL-APEX/pylon/issues/59), [#64](https://github.com/CMKL-APEX/pylon/issues/64) |
 | MSHV: check that a signal-interrupted run returns cleanly. | [#65](https://github.com/CMKL-APEX/pylon/issues/65) |
 
