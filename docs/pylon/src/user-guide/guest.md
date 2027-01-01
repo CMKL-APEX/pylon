@@ -15,8 +15,8 @@ explains what the guest sees and how it reports demand.
   KVM](pylon-vms.md#parking-inside-kvm) is different: an interrupt sent
   to a parked vCPU wakes it, and it runs for a while without a core of
   its own.
-- **The shared page**, 8 KiB at guest-physical address `0xFEDF_0000`
-  (or the `gpa` you set). It starts with the header: magic
+- **The shared page**, 8 KiB at the start of BAR2 of the `pylon-kick`
+  PCI device (`1af4:10f0`). It starts with the header: magic
   `0x5059_4C4F_4E56_4D31` (`"PYLONVM1"`), ABI version `3`, the number of
   vCPU slots and the VM's id. See [Shared-memory
   ABI](../developer-guide/shared-memory-abi.md) for the layout.
@@ -25,8 +25,8 @@ explains what the guest sees and how it reports demand.
 
 `pylon-guest-agent` is a small userspace daemon for Linux guests. It
 maps the shared page through `/dev/pylon` when the `pv-pylon` module is
-loaded, or through `/dev/mem` otherwise. Every interval (50 ms by
-default), it:
+loaded, or from the `pylon-kick` device's BAR in sysfs otherwise. Every
+interval (50 ms by default), it:
 
 - writes the number of runnable threads, from the fourth field of
   `/proc/loadavg` (or `procs_running` in `/proc/stat`), to
@@ -51,12 +51,19 @@ cargo build --release -p pylon-guest-agent
 ./pylon-guest-agent --status              # print the page and exit
 ```
 
-It needs root. Without `pv-pylon`, it also needs a guest kernel that
-allows `/dev/mem` mappings of the page's address. It pins itself to
+It needs root. Without `pv-pylon`, it also needs sysfs mounted and a
+guest kernel that isn't locked down (Secure Boot locks many
+distributions' kernels). It pins itself to
 guest CPU 0; pick another with `--cpu`, but only one of the
 `initial_active_vcpus`, since an agent on a parked vCPU can't report
 demand. All its options are in [Other
 tools](../reference/tools.md#pylon-guest-agent).
+
+**Upgrade the guest's agent before its VM boots on a VMM newer than
+v0.0.13.** The agent from v0.0.13 looks for the page at its old fixed
+address. Without `pv-pylon` it then exits with an invalid magic error
+and the VM reports no demand; with the module, of any version, it works.
+The new agent also works on a v0.0.13 VMM.
 
 The agent only writes telemetry. It leaves vCPU states and revocation
 requests alone: a userspace process can't stop a vCPU, so it can't
@@ -86,8 +93,7 @@ cat /sys/bus/pci/drivers/pv_pylon/*/stats
 ```
 
 Start `pylon-guest-agent` after loading the module. It then maps the
-page through `/dev/pylon`; on x86 a `/dev/mem` mapping fails once the
-module has the page mapped.
+page through `/dev/pylon`.
 
 `stats` counts:
 - the kicks received;

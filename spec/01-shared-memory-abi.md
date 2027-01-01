@@ -34,9 +34,12 @@ pub const VCPU_STATE_RUNNING: u8 = 1;
 pub const VCPU_STATE_PARKING: u8 = 2;
 pub const VCPU_STATE_WAKING: u8 = 3;
 
-/// Fixed Guest Physical Address (GPA) where the Pylon shared page is mapped
-/// when exposed via direct MMIO/RAM region.
+/// Guest physical address of the shared page in VMs started by v0.0.13 or
+/// earlier. Later VMs have it in BAR2 of `pylon-kick` (spec 06 §4.2).
 pub const PYLON_DEFAULT_GPA: u64 = 0xFEDF_0000;
+/// BAR of `pylon-kick` with the shared page in its first 8 KiB, and its size.
+pub const PYLON_KICK_PAGE_BAR: usize = 2;
+pub const PYLON_KICK_PAGE_BAR_SIZE: u64 = 0x1_0000;
 
 /// Cache Line 0: Header metadata written once by VMM at VM creation.
 #[repr(C, align(64))]

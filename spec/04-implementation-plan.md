@@ -42,7 +42,7 @@ This document defines the implementation plan to scaffold and build the **Pylon*
     - `PYLON_MAGIC: u64 = 0x5059_4C4F_4E56_4D31` (`"PYLONVM1"`)
     - `PYLON_ABI_VERSION: u32 = 1`
     - `VCPU_STATE_PARKED: u8 = 0`, `VCPU_STATE_RUNNING: u8 = 1`, `VCPU_STATE_PARKING: u8 = 2`, `VCPU_STATE_WAKING: u8 = 3`
-    - `PYLON_DEFAULT_GPA: u64 = 0xFEDF_0000`
+    - `PYLON_DEFAULT_GPA: u64 = 0xFEDF_0000` (since #59, only for VMs from v0.0.13 or earlier; spec 06 §4.2)
     - `PYLON_SHARED_PAGE_SIZE: usize = 8192`
   - Cache-line-aligned structs (`#[repr(C, align(64))]` and `#[repr(C, align(4096))]`):
     - `PylonHeader` (64 bytes)

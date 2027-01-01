@@ -166,6 +166,8 @@ put it in a new `pylon-clock` crate instead; see Q-A2.)
   other declared range. Mirror it in `arch/src/x86_64/layout.rs` (this also
   closes spec 06 §9's first point for x86 in the short term).
 - The page stays out of the FDT `memory` node (as K4 does for E820 on x86).
+- *Since #59* new VMs have the page in BAR2 of `pylon-kick` (spec 06 §4.2).
+  The constant stays for VMs started by v0.0.13.
 
 ### 4.4 How the guest maps the page (memory attributes)
 On arm64, `/dev/mem` maps anything that isn't kernel RAM as Device-nGnRE
@@ -194,8 +196,11 @@ stage 2:
   `fetch_add`, which is an atomic read-modify-write (`ldadd` with LSE); it is
   now a load and a store, since the agent is the field's only writer. A test
   keeps read-modify-write methods out of the agent's code (A-T4).
-- Long term: spec 06 §9 (page in a `pylon-kick` prefetchable BAR, mapped by
-  `pv-pylon` with `memremap(MEMREMAP_WB)`) removes the problem.
+- Long term: the page in a `pylon-kick` prefetchable BAR (*done, #59*), mapped
+  by `pv-pylon` with `memremap(MEMREMAP_WB)`, removes the problem for guests
+  that load `pv-pylon`. Without the module, the agent maps the BAR through
+  sysfs, which arm64 also makes device or uncached memory, so the
+  `FEAT_S2FWB` requirement stays for those guests.
 
 ### 4.5 `scx-pylon`
 1. `build.rs`: take the multiarch include directory and `-D__TARGET_ARCH_{x86,arm64}`
@@ -424,7 +429,7 @@ Layout (A7):
 - `arch::layout::PYLON_SHARED_START` (`0xFEDF_0000`) and `PYLON_SHARED_SIZE` (`0x2000`) on both x86_64 and aarch64, with compile-time asserts. Both: 64 KiB aligned (a guest with 64 KiB pages can map it), and no overlap with the TPM. x86_64: also clear of the IOAPIC, below the APIC and 4 GiB, and above the KVM identity map. aarch64: inside the 32-bit reserved hole. I checked that each assert fires by moving the address onto the IOAPIC (x86_64) and the TPM (aarch64).
 - `vmm/src/pylon.rs` asserts at compile time that these equal `pylon_abi::PYLON_DEFAULT_GPA` and `PYLON_SHARED_PAGE_SIZE`; `arch` and `pylon-abi` can't see each other, so the VMM, which sees both, checks. Gated to x86_64 and aarch64 so the riscv64 build isn't affected.
 - On x86_64 the page lies outside the range `MEM_32BIT_RESERVED_*` declares (that ends at `0xF800_0000`), as the TPM, IOAPIC and APIC do, so those asserts are the only protection against a future device landing on it. The page is still not in the FDT `memory` node or any RAM listing (K4).
-- No behaviour change: nothing moved, and `gpa=` still overrides the default.
+- No behaviour change: nothing moved, and `gpa=` still overrides the default. (#59 later moved the page to a BAR and removed `gpa=`.)
 
 `FEAT_S2FWB` (A8, Q-A4): not detectable, so a documented requirement (§4.4). Evidence on the reference host (Cortex-X925, kernel `7.0.0-1019-nvidia`): `mrs ID_AA64MMFR2_EL1` from EL0 gives `0x0000000100000000`, with `FWB[43:40]` = 0 while `AT[35:32]` = 1 is visible; `ECV` in `ID_AA64MMFR0_EL1` reads 2 and `WFxT` is advertised, so the core is at least Armv8.7 and must implement `FEAT_S2FWB`. No runtime check or `--pylon` rejection was added, because a check that reads 0 on a core that has the feature would reject valid hosts. With A-T4 the agent no longer does atomic read-modify-writes on the page, so a host without `FEAT_S2FWB` loses coherency guarantees and not correctness of the agent's code. Still to do (A-T8): a note in the book and a check in a real guest.
 

@@ -20,7 +20,7 @@ see [The arbitration engine](arbitration.md).
  |   KVM_RUN or parked          |           |  MatrixEngine, ~1 us sweep |
  +--------------+---------------+           +-------------+--------------+
                 | maps the page at                        | writes owner
-                | GPA 0xFEDF_0000                         | thread IDs
+                | BAR2 of pylon-kick                      | thread IDs
                 v                                         v
  +------------------------------+           +----------------------------+
  | guest                        |           | pylon_pcpu_owners          |
@@ -54,9 +54,10 @@ Policy changes are the one exception: Plane 1 writes them straight into
    `memfd` of 16,384 bytes (the shared page, then the host page), seals
    its size (`F_SEAL_SHRINK`, `F_SEAL_GROW`, `F_SEAL_SEAL`), maps it, zeroes it, writes both headers, and creates a kick and a wake `eventfd` for each
    vCPU slot.
-2. **VMM → Plane 1, at memory setup.** `setup_memory_region` maps the
-   same file into guest-physical memory at `gpa` as a shared memory
-   slot, and starts the `pylon-session` thread. Once `socket` exists,
+2. **VMM → Plane 1, at memory setup.** `setup_memory_region` starts the
+   `pylon-session` thread. (The `pylon-kick` device maps the page's part
+   of the file into the guest later, as a shared memory slot in its
+   BAR2.) Once `socket` exists,
    `register_with_daemon` sends
    one message: newline-terminated JSON (`vm_id`, `num_vcpus`, `kick_signal`,
    `min_cores`, `max_cores`, `priority_weight`, `session`, and

@@ -208,17 +208,23 @@ for these pairs.
 
 ## The page in guest memory
 
-The VMM maps the page as a shared memory slot at `PYLON_DEFAULT_GPA`
-(`0xFEDF_0000`), or at `--pylon gpa=`. On x86_64 that address sits
-between the IOAPIC and the local APIC, outside the PCI windows. Like a
-device BAR, the page is not part of the VMM's guest RAM
-(`GuestMemoryMmap`), so the guest's E820 table, the PVH memory map and
-ACPI don't list it. `MemoryManager` keeps the mapping alive for the
-VM's lifetime. A guest maps it through `/dev/mem`, which
-`CONFIG_STRICT_DEVMEM` allows for addresses that aren't RAM, or through
-`/dev/pylon` when the `pv-pylon` module is loaded. On x86_64 the
-`/dev/mem` mapping then fails, so `pylon-guest-agent` uses `/dev/pylon`
-when it exists.
+The page is the first 8 KiB of BAR2 of the `pylon-kick` PCI device
+(`1af4:10f0`), a 64-bit prefetchable BAR of 64 KiB. The rest of the BAR
+is zeroed memory that nothing uses. The VMM maps the page as a shared
+memory slot wherever the firmware or the guest places the BAR, and BAR0
+reports that address (0 while the BAR is unmapped). Like any BAR, it
+isn't part of the VMM's guest RAM (`GuestMemoryMmap`), so the guest's
+E820 table, the PVH memory map and ACPI don't list it as RAM.
+
+`pylon-guest-agent` looks for the page in this order:
+1. `/dev/pylon`, when the `pv-pylon` module is loaded;
+2. BAR2, through the device's `resource2` file in sysfs;
+3. `/dev/mem` at `PYLON_DEFAULT_GPA` (`0xFEDF_0000`), for a VM that
+   v0.0.13 or earlier started.
+
+A VM that v0.0.13 started keeps its page at the fixed address when a
+newer VMM restores or receives it, because its guest has that address
+mapped. It moves to BAR2 when the VM reboots.
 
 ## Changing the ABI
 

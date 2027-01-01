@@ -1,7 +1,7 @@
 # The --pylon option
 
 ```text
-cloud-hypervisor ... --pylon [socket=<path>,gpa=<addr>,initial_active_vcpus=<n>,min_cores=<n>,max_cores=<n>,priority_weight=<n>,vm_id=<id>,park=kvm|vmm]
+cloud-hypervisor ... --pylon [socket=<path>,initial_active_vcpus=<n>,min_cores=<n>,max_cores=<n>,priority_weight=<n>,vm_id=<id>,park=kvm|vmm]
 ```
 
 Comma-separated `key=value` pairs, parsed like Cloud Hypervisor's other
@@ -17,7 +17,6 @@ key is now an error.
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `socket` | path | none | `pylond`'s control socket, such as `/run/pylon/pylond.sock`. Without it, the VM never registers, and parked vCPUs are never woken. The VMM registers once, at start, and doesn't retry: if the socket doesn't exist yet, it logs that and runs unregistered. |
-| `gpa` | integer, `0x` hex or decimal | `0xfedf0000` | Guest-physical address of the page. Must be a multiple of 4,096. |
 | `initial_active_vcpus` | integer | `--cpus boot` | vCPUs `0 … n-1` always run; the others run during boot and are parked once the guest reports it is up (first `guest_heartbeat`). Capped at the number of slots. |
 | `min_cores` | integer | `1` | Cores `pylond` tries to give the VM before any VM above its minimum, whenever it reports demand. It isn't a reservation: an idle VM holds no cores. |
 | `max_cores` | integer | number of slots | Most cores `pylond` gives the VM. `pylond` rejects the registration if `max_cores` is 0, `min_cores` is above it, or it's above the number of slots. |
@@ -33,7 +32,7 @@ More vCPUs than that is an error.
 | Message | Cause |
 |---|---|
 | `Error parsing --pylon: shm was removed; ...` | The command line still has `shm=<path>`. Drop it. |
-| `Error parsing --pylon: invalid GPA <value>` | `gpa` isn't a number, or isn't 4 KiB-aligned. |
+| `Error parsing --pylon: gpa was removed; ...` | The command line still has `gpa=<addr>`. Drop it. |
 | `Error parsing --pylon options` | An unknown key, a value that isn't a number, or a `park` other than `kvm` or `vmm`. |
 | `--pylon park=kvm needs KVM; use park=vmm` | `park=kvm` on MSHV. |
 | `--pylon supports at most 64 vCPUs, not <n>` | Too many vCPUs. |
@@ -49,7 +48,10 @@ warning ([Troubleshooting](../operator-guide/troubleshooting.md)).
 `pylon` object, and a snapshot's `config.json` keeps it. A VMM started
 without `--pylon` creates a Pylon VM from a `vm.create` body with a
 `pylon` object, and restores one from a snapshot that has one. The
-object has the keys above, with `gpa` as a number. To restore a copy
+object has the keys above, and `gpa`, which says where the page is:
+`null` for BAR2 of the `pylon-kick` device, or a number for the fixed
+address of a VM that v0.0.13 started. Leave it as it is in a snapshot;
+a VM that boots always gets `null`. To restore a copy
 next to the original, change its `vm_id` in `config.json` first
 ([Snapshots and forks](../user-guide/pylon-vms.md#snapshots-and-forks)). A missing key takes
 the default above; a missing `park` is chosen for the VM's hypervisor

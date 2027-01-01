@@ -68,13 +68,13 @@ as "no core on its way".
 
 ### Memory: `setup_memory_region`
 
-Called from `MemoryManager::new` in `vmm/src/memory_manager.rs`. It
-wraps a clone of the shared memory `memfd` in a guest region at `gpa`
-and registers it with the hypervisor as a new memory slot
-(`MemoryVisibility::Shared`). It doesn't add the region to the guest's
-memory map, like a device BAR
-([Shared-memory ABI](shared-memory-abi.md#the-page-in-guest-memory));
-`MemoryManager` keeps the region alive. It then registers the VM with
+Called from `MemoryManager::new` in `vmm/src/memory_manager.rs`. For a
+VM that v0.0.13 started, it maps the shared page at the fixed address in
+the VM's configuration, as a memory slot outside the guest's memory
+map, and `MemoryManager` keeps the region alive. For every other VM it
+maps nothing: the `pylon-kick` device maps the page in its BAR2
+([Shared-memory ABI](shared-memory-abi.md#the-page-in-guest-memory)).
+It then registers the VM with
 `pylond` (`PylonVmmState::register`). With park in KVM it also turns
 halt polling off for the VM (`KVM_CAP_HALT_POLL` set to 0) and only logs
 a warning if that fails. Errors surface as

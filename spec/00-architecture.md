@@ -34,7 +34,7 @@ CMKL-APEX/pylon/
     └── src/
         ├── pylon.rs               # Self-contained Pylon VMM shared-memory & fast-park logic
         ├── config.rs              # Surgical hook: --pylon configuration parameter
-        ├── memory_manager.rs      # Surgical hook: map /dev/shm/<vm-id>-pylon into GPA
+        ├── memory_manager.rs      # Surgical hook: map the shared page for VMs from v0.0.13 (spec 06 §4.2)
         └── cpu.rs                 # Surgical hook: export host_tid & fast-park exit loop
 ```
 

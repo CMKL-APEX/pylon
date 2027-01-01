@@ -99,6 +99,14 @@ object with `PylonConfig`'s fields (`socket`, `gpa`,
   side effect, not a goal: it is tested only as far as a boot from it.
 - A reboot in the same process keeps the state, as today
   (`registered`).
+- **`gpa`** says where the page is (#59, spec 06 §4.2):
+  - `null`, or no `gpa` field: in BAR2 of `pylon-kick`. Every VM that boots
+    gets this, whatever its configuration says. It is always written out, as
+    `null`, so that v0.0.13 refuses the configuration ("invalid type: null,
+    expected u64") instead of mapping the page where the guest doesn't look.
+  - a number: at that fixed address. Only a VM that v0.0.13 started has one.
+    It keeps it through later snapshots and migrations, which v0.0.13 can
+    still read, until it reboots.
 
 ### 3.2 Pausing with parked vCPUs
 
@@ -212,7 +220,8 @@ for Cloud Hypervisor.
 
 ## 5. Compatibility
 
-- **Command line:** `--pylon` is unchanged.
+- **Command line:** `--pylon` is unchanged. (#59 later removed its `gpa` key,
+  which is now an error.)
 - **Snapshots:** a snapshot of a Pylon VM taken by an older VMM can't
   exist (it was refused). A snapshot without `pylon` restores as a VM
   without Pylon, as today.
