@@ -1887,124 +1887,119 @@ impl MatrixEngine {
             i += 1;
         }
 
-        let mut order_idx = 0usize;
-        while order_idx < vm_count {
-            while self.eval_buf[order_idx].needed_cores() > 0 {
-                let recipient_eval = self.eval_buf[order_idx];
-                let recipient_vm = &vms[recipient_eval.vm_idx];
-                // A vCPU that runs without a core first: it runs outside the managed cores
-                // until it gets one. Then stranded work: those tasks wait until their vCPU runs,
-                // while a woken vCPU already runs, on cores its VM owns or on others.
-                let unassigned = Self::unassigned_running_vcpu(recipient_vm);
-                let stranded = if unassigned.is_none() {
-                    Self::take_stranded_vcpu(recipient_vm)
-                } else {
-                    None
-                };
-                let woken_vcpu = if unassigned.is_none() && stranded.is_none() {
-                    self.longest_woken_vcpu(recipient_vm)
-                } else {
-                    None
-                };
-                let woken_pick = woken_vcpu.is_some();
-                let Some(recipient_vcpu) = unassigned
-                    .or(stranded)
-                    .or(woken_vcpu)
-                    .or_else(|| Self::select_parked_vcpu(recipient_vm, now_tsc))
-                else {
-                    break;
-                };
+        for order_idx in 0..vm_count {
+            self.match_vm(vms, vm_count, order_idx, now_tsc);
+        }
+    }
 
-                // 1. Fast Path: Check for an Idle physical core.
-                if let Some(idle_pcpu) = self.find_idle_pcpu(recipient_eval.vm_id) {
-                    self.assign_pcpu(idle_pcpu, recipient_vm, recipient_vcpu, now_tsc);
-                    self.record_woken_grant(idle_pcpu, recipient_vm, woken_pick, now_tsc);
-                    self.eval_buf[order_idx].assigned_cores += 1;
-                    continue;
-                }
+    /// Finds cores for the VM at `order_idx` of `eval_buf` until it has those it wants or none
+    /// is left for it.
+    fn match_vm(&mut self, vms: &[VmHandle], vm_count: usize, order_idx: usize, now_tsc: u64) {
+        while self.eval_buf[order_idx].needed_cores() > 0 {
+            let recipient_eval = self.eval_buf[order_idx];
+            let recipient_vm = &vms[recipient_eval.vm_idx];
+            // A vCPU that runs without a core first: it runs outside the managed cores
+            // until it gets one. Then stranded work: those tasks wait until their vCPU runs,
+            // while a woken vCPU already runs, on cores its VM owns or on others.
+            let unassigned = Self::unassigned_running_vcpu(recipient_vm);
+            let stranded = if unassigned.is_none() {
+                Self::take_stranded_vcpu(recipient_vm)
+            } else {
+                None
+            };
+            let woken_vcpu = if unassigned.is_none() && stranded.is_none() {
+                self.longest_woken_vcpu(recipient_vm)
+            } else {
+                None
+            };
+            let woken_pick = woken_vcpu.is_some();
+            let Some(recipient_vcpu) = unassigned
+                .or(stranded)
+                .or(woken_vcpu)
+                .or_else(|| Self::select_parked_vcpu(recipient_vm, now_tsc))
+            else {
+                break;
+            };
 
-                // 2. Preemption Path: Select an over-allocated or lower-urgency donor core.
-                let floor_ready =
-                    Self::floor_preempt_ready(recipient_vm, now_tsc, self.host_tsc_khz);
-                if recipient_eval.zero_core_wakeup && !floor_ready {
-                    let ready_at =
-                        recipient_vm
-                            .floor_preempt_tsc()
-                            .saturating_add(Self::us_to_cycles(
-                                FLOOR_PREEMPT_INTERVAL_US,
-                                self.host_tsc_khz,
-                            ));
-                    self.note_deadline(ready_at, now_tsc);
-                }
-                let below_floor_allowed = recipient_eval.zero_core_wakeup && floor_ready;
-                let Some(DonorPick {
-                    pcpu: donor_pcpu,
-                    eval_idx: donor_eval_idx,
-                    vcpu: donor_vcpu,
-                    at_floor,
-                    share_move,
-                }) = self.select_donor_pcpu(
-                    vms,
-                    vm_count,
-                    recipient_eval,
-                    below_floor_allowed,
-                    now_tsc,
-                )
-                else {
-                    break;
-                };
-                if at_floor {
-                    recipient_vm.set_floor_preempt_tsc(now_tsc);
-                }
-                if share_move {
-                    recipient_vm.set_share_gain_tsc(now_tsc.max(1));
-                }
-
-                let donor_eval = self.eval_buf[donor_eval_idx];
-                let donor_vm = &vms[donor_eval.vm_idx];
-                let deadline_tsc = now_tsc
-                    .saturating_add(Self::us_to_cycles(self.revoke_grace_us, self.host_tsc_khz));
-
-                self.revoke_yield_count[donor_pcpu] = donor_vm.host_page().vcpus
-                    [donor_vcpu as usize]
-                    .yield_count
-                    .load(Ordering::Acquire);
-                donor_vm.request_park(donor_vcpu as usize, deadline_tsc);
-                // `scx_pylon` lets the donor park without a woken vCPU's turn cutting in. The
-                // handoff writes the recipient over it. The kick ends a woken vCPU's turn now:
-                // a donor preempted by one waited past the forced handoff (#54).
-                let (donor_tid, donor_flags) = self.pcpu_owners.read_owner(donor_pcpu);
-                self.pcpu_owners.write_owner(
-                    donor_pcpu,
-                    donor_tid,
-                    donor_flags | PcpuOwnerFlags::REVOKING.bits(),
-                );
-                let _ = self.pcpu_owners.kick(donor_pcpu);
-                let _ =
-                    self.write_vm_fd(donor_vm, || donor_vm.kick_revoke_irqfd(donor_vcpu as usize));
-
-                self.core_states[donor_pcpu] = CoreState::Revoking {
-                    donor_vm_id: donor_eval.vm_id,
-                    donor_vcpu,
-                    recipient_vm_id: recipient_eval.vm_id,
-                    recipient_vcpu,
-                    deadline_tsc,
-                };
-                self.recipient_registration[donor_pcpu] = recipient_vm.registration();
-                // Phase 2 ran before this revocation existed.
-                self.note_deadline(deadline_tsc, now_tsc);
-                self.revoke_requested_tsc[donor_pcpu] = now_tsc;
-                self.revoke_signalled_tsc[donor_pcpu] = 0;
-                self.revoke_first_signal_tsc[donor_pcpu] = 0;
-                self.record_woken_grant(donor_pcpu, recipient_vm, woken_pick, now_tsc);
-                // Reserve the recipient vCPU so later matches don't pick it for another core.
-                recipient_vm.set_assigned_pcpu(recipient_vcpu as usize, donor_pcpu as u8);
-                self.eval_buf[donor_eval_idx].assigned_cores = self.eval_buf[donor_eval_idx]
-                    .assigned_cores
-                    .saturating_sub(1);
-                self.eval_buf[order_idx].incoming_cores += 1;
+            // 1. Fast Path: Check for an Idle physical core.
+            if let Some(idle_pcpu) = self.find_idle_pcpu(recipient_eval.vm_id) {
+                self.assign_pcpu(idle_pcpu, recipient_vm, recipient_vcpu, now_tsc);
+                self.record_woken_grant(idle_pcpu, recipient_vm, woken_pick, now_tsc);
+                self.eval_buf[order_idx].assigned_cores += 1;
+                continue;
             }
-            order_idx += 1;
+
+            // 2. Preemption Path: Select an over-allocated or lower-urgency donor core.
+            let floor_ready = Self::floor_preempt_ready(recipient_vm, now_tsc, self.host_tsc_khz);
+            if recipient_eval.zero_core_wakeup && !floor_ready {
+                let ready_at = recipient_vm
+                    .floor_preempt_tsc()
+                    .saturating_add(Self::us_to_cycles(
+                        FLOOR_PREEMPT_INTERVAL_US,
+                        self.host_tsc_khz,
+                    ));
+                self.note_deadline(ready_at, now_tsc);
+            }
+            let below_floor_allowed = recipient_eval.zero_core_wakeup && floor_ready;
+            let Some(DonorPick {
+                pcpu: donor_pcpu,
+                eval_idx: donor_eval_idx,
+                vcpu: donor_vcpu,
+                at_floor,
+                share_move,
+            }) =
+                self.select_donor_pcpu(vms, vm_count, recipient_eval, below_floor_allowed, now_tsc)
+            else {
+                break;
+            };
+            if at_floor {
+                recipient_vm.set_floor_preempt_tsc(now_tsc);
+            }
+            if share_move {
+                recipient_vm.set_share_gain_tsc(now_tsc.max(1));
+            }
+
+            let donor_eval = self.eval_buf[donor_eval_idx];
+            let donor_vm = &vms[donor_eval.vm_idx];
+            let deadline_tsc =
+                now_tsc.saturating_add(Self::us_to_cycles(self.revoke_grace_us, self.host_tsc_khz));
+
+            self.revoke_yield_count[donor_pcpu] = donor_vm.host_page().vcpus[donor_vcpu as usize]
+                .yield_count
+                .load(Ordering::Acquire);
+            donor_vm.request_park(donor_vcpu as usize, deadline_tsc);
+            // `scx_pylon` lets the donor park without a woken vCPU's turn cutting in. The
+            // handoff writes the recipient over it. The kick ends a woken vCPU's turn now:
+            // a donor preempted by one waited past the forced handoff (#54).
+            let (donor_tid, donor_flags) = self.pcpu_owners.read_owner(donor_pcpu);
+            self.pcpu_owners.write_owner(
+                donor_pcpu,
+                donor_tid,
+                donor_flags | PcpuOwnerFlags::REVOKING.bits(),
+            );
+            let _ = self.pcpu_owners.kick(donor_pcpu);
+            let _ = self.write_vm_fd(donor_vm, || donor_vm.kick_revoke_irqfd(donor_vcpu as usize));
+
+            self.core_states[donor_pcpu] = CoreState::Revoking {
+                donor_vm_id: donor_eval.vm_id,
+                donor_vcpu,
+                recipient_vm_id: recipient_eval.vm_id,
+                recipient_vcpu,
+                deadline_tsc,
+            };
+            self.recipient_registration[donor_pcpu] = recipient_vm.registration();
+            // Phase 2 ran before this revocation existed.
+            self.note_deadline(deadline_tsc, now_tsc);
+            self.revoke_requested_tsc[donor_pcpu] = now_tsc;
+            self.revoke_signalled_tsc[donor_pcpu] = 0;
+            self.revoke_first_signal_tsc[donor_pcpu] = 0;
+            self.record_woken_grant(donor_pcpu, recipient_vm, woken_pick, now_tsc);
+            // Reserve the recipient vCPU so later matches don't pick it for another core.
+            recipient_vm.set_assigned_pcpu(recipient_vcpu as usize, donor_pcpu as u8);
+            self.eval_buf[donor_eval_idx].assigned_cores = self.eval_buf[donor_eval_idx]
+                .assigned_cores
+                .saturating_sub(1);
+            self.eval_buf[order_idx].incoming_cores += 1;
         }
     }
 
