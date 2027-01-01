@@ -13,9 +13,9 @@ use std::{io, thread};
 
 use pylon_abi::clock::read_counter;
 use pylon_abi::{
-    MAX_VCPUS, PCPU_UNASSIGNED, PYLON_ABI_VERSION, PYLON_DEFAULT_GPA, PYLON_MAGIC,
-    PYLON_SHARED_PAGE_SIZE, PylonHeader, PylonSharedPage, VCPU_STATE_PARKED, VCPU_STATE_RUNNING,
-    VCPU_STATE_WAKING,
+    MAX_VCPUS, PCPU_UNASSIGNED, PYLON_ABI_VERSION, PYLON_DEFAULT_GPA, PYLON_KICK_DEVICE_ID,
+    PYLON_KICK_PAGE_BAR, PYLON_KICK_VENDOR_ID, PYLON_MAGIC, PYLON_SHARED_PAGE_SIZE, PylonHeader,
+    PylonSharedPage, VCPU_STATE_PARKED, VCPU_STATE_RUNNING, VCPU_STATE_WAKING,
 };
 use thiserror::Error;
 
@@ -112,6 +112,9 @@ impl TelemetryReader for LinuxProcfsReader {
 /// The shared page as the `pv-pylon` guest kernel module exposes it (`pylon/guest/linux`).
 pub const PV_PYLON_DEVICE: &str = "/dev/pylon";
 
+/// Where sysfs lists the PCI devices.
+pub const PCI_DEVICES: &str = "/sys/bus/pci/devices";
+
 /// Backing memory handle for the Pylon shared page.
 pub enum PylonMemoryBackend {
     Mmap(memmap2::MmapMut),
@@ -124,8 +127,40 @@ unsafe impl Send for PylonMemoryBackend {}
 unsafe impl Sync for PylonMemoryBackend {}
 
 impl PylonMemoryBackend {
-    /// Map GPA at `0xFEDF_0000` via `/dev/mem`.
-    pub fn from_dev_mem(gpa: u64) -> Result<Self, PylonGuestError> {
+    /// Map the page from the `pylon-kick` device's BAR, given sysfs's directory of PCI devices
+    /// ([`PCI_DEVICES`]). `None` if no device has that BAR, as with a VMM up to v0.0.13.
+    pub fn from_pci(devices: &Path) -> Result<Option<Self>, PylonGuestError> {
+        let has_id = |device: &Path, file, id: u16| {
+            fs::read_to_string(device.join(file))
+                .is_ok_and(|value| value.trim() == format!("{id:#06x}"))
+        };
+        let Some(device) = fs::read_dir(devices)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|device| {
+                has_id(device, "vendor", PYLON_KICK_VENDOR_ID)
+                    && has_id(device, "device", PYLON_KICK_DEVICE_ID)
+            })
+        else {
+            return Ok(None);
+        };
+        let bar = device.join(format!("resource{PYLON_KICK_PAGE_BAR}"));
+        if !bar.exists() {
+            return Ok(None);
+        }
+
+        // The BAR isn't mapped until the device is enabled, which no driver has done.
+        let enable = device.join("enable");
+        if fs::read_to_string(&enable)?.trim() == "0" {
+            fs::write(&enable, "1")?;
+        }
+        Self::from_file(bar).map(Some)
+    }
+
+    /// Map the page via `/dev/mem` at [`PYLON_DEFAULT_GPA`], where VMMs up to v0.0.13 have it.
+    pub fn from_dev_mem() -> Result<Self, PylonGuestError> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -134,10 +169,10 @@ impl PylonMemoryBackend {
             .map_err(PylonGuestError::OpenFailed)?;
 
         // SAFETY: Mapping the Pylon shared MMIO page via /dev/mem with O_SYNC is safe
-        // because the physical region 0xFEDF_0000 is reserved MMIO provided by the hypervisor.
+        // because that physical region is reserved MMIO provided by the hypervisor.
         let mmap = unsafe {
             memmap2::MmapOptions::new()
-                .offset(gpa)
+                .offset(PYLON_DEFAULT_GPA)
                 .len(PYLON_SHARED_PAGE_SIZE)
                 .map_mut(&file)
                 .map_err(|e| PylonGuestError::MmapFailed(e.to_string()))?
@@ -264,8 +299,8 @@ impl<R: TelemetryReader> PylonGuestAgent<R> {
             .store(runnable, Ordering::Release);
 
         // 2. Increment heartbeat. The agent is its only writer, so a load and a store do the
-        //    job of `fetch_add`. The page is mapped through `/dev/mem`, which on arm64 is
-        //    device memory, where atomic read-modify-writes aren't supported.
+        //    job of `fetch_add`. The page may be mapped through sysfs or `/dev/mem`, which on
+        //    arm64 is device memory, where atomic read-modify-writes aren't supported.
         let heartbeat = &page.telemetry.guest_heartbeat;
         heartbeat.store(
             heartbeat.load(Ordering::Relaxed).wrapping_add(1),
@@ -357,13 +392,6 @@ impl<R: TelemetryReader> PylonGuestAgent<R> {
 }
 
 impl PylonGuestAgent<LinuxProcfsReader> {
-    /// Connect to the Pylon shared page at GPA (defaults to `0xFEDF_0000`).
-    pub fn connect_gpa(gpa: Option<u64>) -> Result<Self, PylonGuestError> {
-        let gpa_val = gpa.unwrap_or(PYLON_DEFAULT_GPA);
-        let backend = PylonMemoryBackend::from_dev_mem(gpa_val)?;
-        Self::new(backend, LinuxProcfsReader::new())
-    }
-
     /// Connect to a shared memory file directly (e.g., `/dev/shm/...`).
     pub fn connect_file<P: AsRef<Path>>(path: P) -> Result<Self, PylonGuestError> {
         let backend = PylonMemoryBackend::from_file(path)?;
@@ -434,6 +462,38 @@ mod tests {
         assert!(LinuxProcfsReader::parse_loadavg_content(&loadavg).unwrap() >= 1);
         let stat = fs::read_to_string("/proc/stat").unwrap();
         assert!(LinuxProcfsReader::parse_stat_content(&stat).unwrap() >= 1);
+    }
+
+    /// The agent finds the page in `pylon-kick`'s BAR and enables the device first. Without the
+    /// BAR there is nothing to map.
+    #[test]
+    fn test_from_pci_maps_the_kick_devices_bar() {
+        let devices = tempfile::tempdir().unwrap();
+        let add = |name: &str, vendor: &str, device: &str| {
+            let dir = devices.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("vendor"), vendor).unwrap();
+            fs::write(dir.join("device"), device).unwrap();
+            fs::write(dir.join("enable"), "0\n").unwrap();
+            dir
+        };
+        let from_pci = || PylonMemoryBackend::from_pci(devices.path()).unwrap();
+
+        let other = add("0000:00:01.0", "0x1af4\n", "0x1041\n");
+        fs::write(other.join("resource2"), [0; PYLON_SHARED_PAGE_SIZE]).unwrap();
+        assert!(from_pci().is_none());
+
+        let kick = add("0000:00:02.0", "0x1af4\n", "0x10f0\n");
+        assert!(from_pci().is_none());
+
+        let mut page = vec![0; PYLON_SHARED_PAGE_SIZE];
+        page[..8].copy_from_slice(&PYLON_MAGIC.to_ne_bytes());
+        fs::write(kick.join("resource2"), page).unwrap();
+        let backend = from_pci().unwrap();
+        let magic = &backend.as_shared_page().header.magic;
+        assert_eq!(magic.load(Ordering::Relaxed), PYLON_MAGIC);
+        assert_eq!(fs::read_to_string(kick.join("enable")).unwrap(), "1");
+        assert_eq!(fs::read_to_string(other.join("enable")).unwrap(), "0\n");
     }
 
     #[test]
@@ -529,9 +589,9 @@ mod tests {
         unsafe { drop(Box::from_raw(page_ptr)) };
     }
 
-    /// The agent maps the page through `/dev/mem`, which on arm64 is device memory, where atomic
-    /// read-modify-writes (`ldadd`, `swp`, exclusives) aren't supported (`spec/07-aarch64-support.md`
-    /// §4.4). It may only load and store. Read-modify-write methods compile to those instructions,
+    /// The agent may map the page through sysfs or `/dev/mem`, which on arm64 is device memory,
+    /// where atomic read-modify-writes (`ldadd`, `swp`, exclusives) aren't supported
+    /// (`spec/07-aarch64-support.md` §4.4). It may only load and store. Read-modify-write methods compile to those instructions,
     /// so keep them out of the agent's own code.
     #[test]
     fn test_agent_does_no_read_modify_write_on_the_page() {

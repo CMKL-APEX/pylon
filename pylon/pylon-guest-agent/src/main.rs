@@ -14,8 +14,10 @@ use std::time::Duration;
 
 use clap::Parser;
 use log::{info, warn};
+use pylon_abi::PYLON_DEFAULT_GPA;
 use pylon_guest_agent::{
-    GuestAgentStatus, LinuxProcfsReader, PV_PYLON_DEVICE, PylonGuestAgent, PylonMemoryBackend,
+    GuestAgentStatus, LinuxProcfsReader, PCI_DEVICES, PV_PYLON_DEVICE, PylonGuestAgent,
+    PylonMemoryBackend,
 };
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::flag;
@@ -27,10 +29,6 @@ use signal_hook::flag;
     version
 )]
 struct Args {
-    /// Guest Physical Address (GPA) where Pylon shared memory is mapped (hex or dec)
-    #[arg(long, default_value = "0xFEDF0000", value_parser = parse_hex_or_dec)]
-    gpa: u64,
-
     /// Direct shared memory file path (used on host or mock test environments)
     #[arg(long)]
     shm: Option<PathBuf>,
@@ -52,14 +50,6 @@ struct Args {
     /// Perform a single telemetry sampling pass and exit
     #[arg(long)]
     once: bool,
-}
-
-fn parse_hex_or_dec(s: &str) -> Result<u64, String> {
-    if let Some(stripped) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u64::from_str_radix(stripped, 16).map_err(|e| format!("invalid hex GPA: {e}"))
-    } else {
-        s.parse::<u64>().map_err(|e| format!("invalid GPA: {e}"))
-    }
 }
 
 /// Restricts the calling thread to `cpu`.
@@ -113,15 +103,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         info!("Connecting to Pylon shared memory file: {shm_path:?}");
         PylonMemoryBackend::from_file(shm_path)?
     } else if Path::new(PV_PYLON_DEVICE).exists() {
-        // `pv-pylon` maps the page itself, and x86 then refuses a `/dev/mem` mapping of it.
+        // `pv-pylon` maps the page itself, and x86 then refuses another kind of mapping.
         info!("Connecting to Pylon shared memory via {PV_PYLON_DEVICE}");
         PylonMemoryBackend::from_file(PV_PYLON_DEVICE)?
+    } else if let Some(backend) = PylonMemoryBackend::from_pci(Path::new(PCI_DEVICES))? {
+        info!("Connected to Pylon shared memory in the pylon-kick device's BAR");
+        backend
     } else {
-        info!(
-            "Connecting to Pylon shared memory via /dev/mem at GPA 0x{:X}",
-            args.gpa
-        );
-        PylonMemoryBackend::from_dev_mem(args.gpa)?
+        info!("Connecting to Pylon shared memory via /dev/mem at GPA {PYLON_DEFAULT_GPA:#X}");
+        PylonMemoryBackend::from_dev_mem()?
     };
 
     let agent = PylonGuestAgent::new(backend, LinuxProcfsReader::new())?;
