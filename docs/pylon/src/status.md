@@ -1,9 +1,9 @@
 # Status and roadmap
 
 This page says what works in Pylon today, what doesn't, and what is
-planned. It reflects the `v0.0.13` release (see the [release
+planned. It reflects the `v0.0.14` release (see the [release
 notes](release-notes.md)). Open work is tracked as GitHub issues on the
-[`v0.0.14` milestone](https://github.com/CMKL-APEX/pylon/milestone/7).
+[`v0.0.15` milestone](https://github.com/CMKL-APEX/pylon/milestone/8).
 The detailed tracker is
 [`spec/05-implementation-status.md`](https://github.com/CMKL-APEX/pylon/blob/main/spec/05-implementation-status.md).
 
@@ -135,13 +135,14 @@ and fixed `scx_pylon` on large hosts and on 6.17 kernels.
 `v0.0.11` ([milestone](https://github.com/CMKL-APEX/pylon/milestone/4)) added an opt-in adaptive engine that sleeps when idle ([#142](https://github.com/CMKL-APEX/pylon/issues/142)).
 `v0.0.12` ([milestone](https://github.com/CMKL-APEX/pylon/milestone/5)) added snapshot and restore of Pylon VMs ([spec 12](https://github.com/CMKL-APEX/pylon/blob/main/spec/12-snapshot-restore.md)).
 `v0.0.13` ([milestone](https://github.com/CMKL-APEX/pylon/milestone/6)) added live migration of Pylon VMs ([spec 13](https://github.com/CMKL-APEX/pylon/blob/main/spec/13-live-migration.md)) and the kick path on aarch64.
-The next release is `v0.0.14` ([milestone](https://github.com/CMKL-APEX/pylon/milestone/7)):
+`v0.0.14` ([milestone](https://github.com/CMKL-APEX/pylon/milestone/7)) moved the shared page into a BAR of `pylon-kick` ([#59](https://github.com/CMKL-APEX/pylon/issues/59)) and fixed cores lost in a migration on one host ([#192](https://github.com/CMKL-APEX/pylon/issues/192)).
+The next release is `v0.0.15` ([milestone](https://github.com/CMKL-APEX/pylon/milestone/8)):
 
 | Work | Issues |
 |---|---|
 | Measure what ends parks on x86_64; cut the wake-latency tail that remains. | [#52](https://github.com/CMKL-APEX/pylon/issues/52) |
 | Get a PCI ID. | [#64](https://github.com/CMKL-APEX/pylon/issues/64) |
-| MSHV: run Pylon on a host. From the code, a signal-interrupted run returns cleanly. | [#65](https://github.com/CMKL-APEX/pylon/issues/65) |
+| Stop a VM with no cores from trading cores nonstop with a busy VM, with `park=vmm`. | [#197](https://github.com/CMKL-APEX/pylon/issues/197) |
 
 [Enhancements](developer-guide/enhancements.md) explains the design of
 the cooperative path.

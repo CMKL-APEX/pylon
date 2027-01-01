@@ -1,5 +1,81 @@
 # Release notes
 
+## v0.0.14
+
+Moves the shared page into the `pylon-kick` device, and fixes two
+`pylond` bugs: a VM left without cores after a live migration on one
+host, and a guest that hung with `park=vmm`.
+
+### Changes since v0.0.13
+
+- **The shared page is in a BAR of `pylon-kick`** ([#59](https://github.com/CMKL-APEX/pylon/issues/59),
+  [#193](https://github.com/CMKL-APEX/pylon/pull/193)). It was at a fixed guest address, which every guest memory
+  layout had to keep free. Now the guest places it like any other PCI
+  resource. Without `pv-pylon`, the guest agent finds the device in
+  sysfs. `--pylon gpa=` and the agent's `--gpa` are gone. See [The shared
+  memory ABI](developer-guide/shared-memory-abi.md).
+- **A VM gets cores again after a live migration on one host**
+  ([#192](https://github.com/CMKL-APEX/pylon/issues/192), [#194](https://github.com/CMKL-APEX/pylon/pull/194)). `pylond` kept the source's cores assigned to
+  vCPUs of the destination that it had never woken. A busy VM stayed at
+  0 cores, even after a reboot, and so did a source whose migration
+  failed. Tested on aarch64, and on x86_64 with `park=vmm`.
+- **A due timer on a parked vCPU gets a spare core with `park=vmm`**
+  ([#195](https://github.com/CMKL-APEX/pylon/issues/195), [#196](https://github.com/CMKL-APEX/pylon/pull/196)). While a VM held a core, tasks sleeping on its
+  parked vCPUs might never wake, even with idle managed CPUs. On x86_64,
+  the load that showed it hung in 10 of 24 runs before, and in none of
+  24 now. `park=kvm`, the default on KVM, never had this problem.
+- **`SHA256SUMS` lists every release file** ([#183](https://github.com/CMKL-APEX/pylon/pull/183)), not only
+  `pylon-x86_64` and `pylond-x86_64`.
+- **The overcommit benchmark notices when `scx_pylon` is disabled**
+  partway through a run ([#129](https://github.com/CMKL-APEX/pylon/issues/129), [#186](https://github.com/CMKL-APEX/pylon/pull/186)), and leaves that run out of
+  the comparison.
+- **Measured, with no change to the code:**
+  - a packet wakes a VM that holds no core with `park=kvm`, on x86_64
+    and aarch64 ([#57](https://github.com/CMKL-APEX/pylon/issues/57), [#190](https://github.com/CMKL-APEX/pylon/pull/190), [#191](https://github.com/CMKL-APEX/pylon/pull/191));
+  - reporting critical sections gave no measurable gain, so it isn't
+    planned ([#56](https://github.com/CMKL-APEX/pylon/issues/56), [#189](https://github.com/CMKL-APEX/pylon/pull/189));
+  - what ends a park inside KVM on x86_64 ([#52](https://github.com/CMKL-APEX/pylon/issues/52), [#185](https://github.com/CMKL-APEX/pylon/pull/185));
+  - from the code, an interrupted vCPU run on MSHV returns cleanly
+    ([#65](https://github.com/CMKL-APEX/pylon/issues/65), [#187](https://github.com/CMKL-APEX/pylon/pull/187)). Pylon hasn't been run on an MSHV host.
+
+### Compatibility
+
+The shared-page ABI version and the host page version are unchanged.
+
+- **Upgrade the guest agent before its VM boots or reboots on this
+  VMM**, if the guest doesn't load `pv-pylon`. v0.0.13's agent looks for
+  the page at the old address, exits with an invalid magic error, and
+  the VM reports no demand. With the module, of any version, it works.
+  This release's agent also works on a v0.0.13 VMM.
+- **Drop `gpa=` from `--pylon`** and `--gpa` from the agent's command
+  line: both are now errors.
+- **A VM that comes from v0.0.13**, by snapshot or migration, keeps its
+  page at the old address until it reboots.
+- **A VM started by this release can't go back to v0.0.13.** An older
+  VMM refuses its snapshot or migration ("invalid type: null, expected
+  u64"), and the source of a refused migration keeps running the VM.
+- **Both `pylond` fixes need this release's `pylond`.** It also manages
+  VMs of a v0.0.13 VMM.
+
+### Known limits added
+
+- **With `park=vmm`, a due timer waits for a spare core** while the VM
+  holds a core: next to a busy VM, or at its `max_cores`, tasks sleeping
+  on its parked vCPUs may not wake.
+- **With `park=vmm` and `min_cores=0`**, a VM with sleeping tasks can
+  trade cores nonstop with a busy VM ([#197](https://github.com/CMKL-APEX/pylon/issues/197)). `pylond` then uses most
+  of a CPU, even in adaptive mode. This isn't new in this release.
+- **A source may run unmanaged after a failed migration** if the
+  destination's VMM hangs after registering: `pylond` refuses the
+  source, which tries again only when `pylond` restarts. Seen on x86_64
+  only with a VMM stopped on purpose. This isn't new in this release.
+- **Firmware boot on aarch64, and aarch64 guests with 64 KiB pages,**
+  haven't been tested with the page in the BAR.
+
+The known limits of v0.0.13, v0.0.12, v0.0.11, v0.0.9 and v0.0.8 below
+still apply, except that the overcommit benchmark now notices a disabled
+`scx_pylon`.
+
 ## v0.0.13
 
 Lets a VM with `--pylon` be live-migrated, makes the `pv-pylon` guest
