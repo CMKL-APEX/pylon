@@ -930,8 +930,26 @@ meanwhile. The host was itself a VM (x86_64, Linux 7.3, nested KVM) with
 - **With `park=vmm`, VM 2 is unreachable** while it has no core. It
   doesn't even answer ARP. Only this park would need a producer for the
   doorbell, and none is planned.
-- **Not tested:** bare metal, aarch64, a host without `scx_pylon`,
+- **Not tested:** bare-metal x86_64, a host without `scx_pylon`,
   vhost-user and passthrough devices, and throughput.
+
+**On bare-metal aarch64** (DGX Spark, 2027-01-01) the result is the same.
+The setup differs a little: Linux 7.0 guests booted from an initramfs, with
+`pv-pylon` loaded, and another script than `ping.sh`. The VMs, the three
+managed CPUs and the pings are as above.
+
+| | `park=kvm`, run 1 | `park=kvm`, run 2 | `park=vmm` |
+|---|---|---|---|
+| Pings answered | 300 of 300 | 300 of 300 | 0 of 300 |
+| Round trip, average | 0.42 ms | 0.45 ms | - |
+| Round trip, maximum | 1.01 ms | 2.14 ms | - |
+| Samples with no core | 3,029 of 3,029 | 3,035 of 3,035 | 0 of 4,623 |
+
+With `park=vmm`, VM 2 held one core in every sample and still answered
+nothing. So a core alone didn't make it reachable, and a doorbell, which
+only gets the VM a core, might not have helped. The cause wasn't
+confirmed; the vCPU that the interrupt targets may have stayed parked. This
+was a single run.
 
 ## 8. Alternatives Considered
 
