@@ -248,7 +248,9 @@ These are from spec 06 §10:
   `in_critical_section`. *Answered:* Linux 6.3, which `pv-pylon` needs,
   and no hooks: critical sections won't be reported
   ([#56](https://github.com/CMKL-APEX/pylon/issues/56)).
-- **Q4.** Whether MSHV reports a signal-interrupted run the way KVM does
+- **Q4.** *Answered from the code:* MSHV reports a signal-interrupted run
+  the way KVM does, so a forced park works the same way. Pylon hasn't been
+  run on an MSHV host
   ([#65](https://github.com/CMKL-APEX/pylon/issues/65)).
 - **Q5.** *Answered:* how a VMM reconnects after `pylond` restarts.
   It keeps its registration open as a session, runs the VM unmanaged
