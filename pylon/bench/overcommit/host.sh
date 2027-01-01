@@ -74,6 +74,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# The kernel's sched_ext state, scheduler and count of schedulers enabled since boot.
+scx_state() {
+    cat /sys/kernel/sched_ext/{state,root/ops,enable_seq} 2>/dev/null | paste -sd ' '
+}
+
 # The CPU time of every thread of the given processes, in nanoseconds.
 cpu_ns() {
     for p in "$@"; do sudo cat /proc/"$p"/task/*/schedstat; done | awk '{s += $1} END {printf "%d", s}'
@@ -119,6 +124,8 @@ if [ "$SYSTEM" = pylon ]; then
         log "ABORT: scx_pylon not attached"
         exit 1
     }
+    SCX_SINCE=$(date +%s)
+    SCX_SEQ=$(cat /sys/kernel/sched_ext/enable_seq)
 fi
 for v in 1 2; do
     # No core scheduling, as in the earlier real-guest runs: it would keep the
@@ -169,5 +176,16 @@ for _ in $(seq 60); do
     sudo grep -aq "PYLONBENCH done" serial1.log && sudo grep -aq "PYLONBENCH done" serial2.log && break
     sleep 2
 done
+if [ "$SYSTEM" = pylon ]; then
+    # The kernel can disable scx_pylon partway; the VMs then run on under the fair scheduler, on
+    # every CPU, and the numbers look normal.
+    if [ "$(scx_state)" = "enabled pylon $SCX_SEQ" ]; then
+        result "scx_pylon=ok"
+    else
+        result "scx_pylon=DISABLED"
+        log "INVALID: scx_pylon was disabled during the run; sched_ext is now: $(scx_state)"
+        sudo journalctl -k -q -o short-precise --since "@$SCX_SINCE" --grep sched_ext | tee -a result.log
+    fi
+fi
 result "lockups=$(sudo cat serial1.log serial2.log | grep -a -c -i -E 'soft lockup|rcu.*stall|hung task')"
-log "finished: $(tail -2 result.txt | tr '\n' ' ')"
+log "finished: $(tail -n +2 result.txt | tr '\n' ' ')"

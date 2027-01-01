@@ -81,7 +81,7 @@ run_one() { # scenario system rep load1 load2
     scp -q -o BatchMode=yes "$BENCH_HOST:$remote"/{result.txt,result.log,host.out,serial1.log,serial2.log,ch1.log,ch2.log} "$dir/" || true
     scp -q -o BatchMode=yes "$BENCH_HOST:$remote/pylond.log" "$dir/" 2>/dev/null || true
     ssh -o BatchMode=yes "$BENCH_HOST" "sudo rm -rf $remote"
-    grep -h "restored\|ABORT" "$dir/result.log" || echo "  no log: see the test host"
+    grep -h "restored\|ABORT\|INVALID" "$dir/result.log" || echo "  no log: see the test host"
 }
 
 for rep in $(seq "$REPS"); do

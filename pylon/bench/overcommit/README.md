@@ -50,6 +50,10 @@ a core.
 - Each system's work against `upstream`'s, per VM, averaged over the two
   VMs.
 - For `noisy`, VM 1's round trip, p50 / p99 / p99.9 in µs.
+- Whether `scx_pylon` stayed enabled for the whole run. If the kernel
+  disabled it partway, the VMs ran on under the fair scheduler on every
+  CPU. The table shows such a run as `DISABLED` and leaves it out of the
+  comparison with `upstream`; `result.log` has the kernel's reason.
 
 ## Running it
 
