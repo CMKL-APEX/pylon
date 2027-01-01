@@ -284,9 +284,9 @@ Migrations were precopy over TCP to `127.0.0.1`.
 
 | | Run | Result |
 |---|---|---|
-| V1, V2 | `park=kvm` | Not run. `pylond` refused to attach `scx_pylon` because a vCPU of the other VM has a core scheduling cookie and the kernel lacks the `sched_ext` core scheduling fixes (#15). |
+| V1, V2 | `park=kvm` | Not run. `pylond` refused to attach `scx_pylon` because a vCPU of the other VM has a core scheduling cookie and the kernel lacks the `sched_ext` core scheduling fixes (#15). See §9.3. |
 | V2 | `park=vmm` | `send-migration` finished in 1.7 s with 11 ms of downtime. The destination registered as VM 10 with no refusal and its extra vCPUs were parked again. It parked 268 times cooperatively and once by force in its first 5 s, and 3,524 and once by 70 s, against 0 and 16 before. |
-| V2 | Postcopy | Not run. |
+| V2 | Postcopy | Not run. See §9.3. |
 | V3 | A destination whose `pylond` socket was moved away | The receive failed with "Failed to connect to pylond: the socket doesn't exist", in about 4 s, and the source kept running. It registered again once the socket was back. |
 | V4 | Downtime, 2 GiB | 11 ms over 1.7 s for VM 10, against 8 ms over 0.9 s for the same VM without `--pylon`. |
 | §3.5 | Counter rate | The same-host migration passed the check. A refusal needs a second host with another rate. |
@@ -301,8 +301,44 @@ Migrations were precopy over TCP to `127.0.0.1`.
   then on its load progressed, and `pv-pylon` counted 3,720 kicks,
   3,718 parks and 1 forwarded kick.
 - **Both guests logged soft lockups**, VM 11 without ever migrating.
-  This fits the `park=vmm` IPI stall of spec 08 §1. Guest health needs
-  a `park=kvm` run.
+  This fits the `park=vmm` IPI stall of spec 08 §1. §9.3 checks the
+  guest's health with `park=kvm`.
 - **V4 is one run of each VM**, and VM 10's guest was stalled during
   its own, so it may have dirtied less memory than a working guest.
-- **Not run on x86_64:** `park=kvm`, postcopy and V5.
+- **Not run on this host:** `park=kvm` and postcopy, which §9.3 covers
+  in a nested VM, and V5.
+
+### 9.3 x86_64, nested: `park=kvm` and postcopy (2027-01-01)
+
+**Setup:** the host was itself a VM (8 vCPUs, 16 GiB, Linux
+7.0.0-38-generic) on an AMD EPYC 9124, with nested KVM and no other
+VMs, so `scx_pylon` could attach. It ran `main` at `d1ce84b19` (with
+#201). The rest is as in §9.2, with `park=kvm` and both VMs on one
+host. Each row is one run. The load's rate is in thousands of `pipes`
+rounds per second.
+
+| | Run | Load before → after | Parks 70 s on (cooperative / forced) | Kicks, VM 10 / VM 11 |
+|---|---|---|---|---|
+| V1 | Precopy, UNIX socket | 88 → 87 | 6,470 / 38 | 8,024 / 8,044 |
+| V1 | Precopy, TCP | 87 → 86 | 6,413 / 48 | 8,003 / 7,979 |
+| V2 | Postcopy, UNIX socket | 86 → 74 | 7,173 / 99 | 8,906 / 8,711 |
+| V2 | Postcopy, TCP | 87 → 74 | 7,803 / 134 | 9,529 / 9,350 |
+
+- **The guest stays healthy after the move.** In every run its load
+  went on at once, and neither guest logged a soft lockup or an RCU
+  stall. The destination registered as VM 10 with no refusal.
+- **`pv-pylon` keeps working.** No kick was forwarded, and VM 10 took
+  about as many as VM 11, which never moved.
+- **V3 passed in all four runs:** with `pylond`'s socket moved away, the
+  migration failed with "Failed to connect to pylond: the socket
+  doesn't exist", the VM kept running, and it registered again once the
+  socket was back.
+- **Postcopy leaves the guest slower, with or without Pylon.** Its load
+  ran about 15% slower for the two minutes until V3. A VM without
+  `--pylon` lost about 10% too. 90 s after the move, that VM had 112 MiB
+  of its memory in huge pages, against 2,048 MiB after a precopy
+  migration, which probably explains the loss.
+- **The timings aren't bare metal's.** Precopy took 0.7–0.8 s with 9 ms
+  of downtime, and postcopy's downtime was 13–19 ms.
+- **Not run on x86_64:** `park=kvm` on bare metal, V5, and the refusal
+  of a host with another counter rate (§3.5).
