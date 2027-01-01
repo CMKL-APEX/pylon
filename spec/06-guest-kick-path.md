@@ -520,10 +520,10 @@ the VMM installs its logger afterwards. The VMM now also reads
 
 - **x86_64 / KVM:** primary target.
 - **MSHV:** the device and MSI-X path go through the generic interrupt
-  manager. We still need to verify that the MSHV backend maps an interrupted
-  run (`EINTR`) to `VmExit::Ignore` the same way KVM does (Q4). Until then,
-  `--pylon` should be rejected with a clear error on MSHV, so it doesn't
-  silently lose the forced path.
+  manager. The MSHV backend maps an interrupted run (`EINTR`) to
+  `VmExit::Ignore` the same way KVM does (Q4), so the forced path works there
+  by design and `--pylon` isn't rejected on x86_64. Pylon hasn't been run on
+  an MSHV host.
 - **aarch64:** the device, MMIO doorbell, and MSI-X (GICv3 ITS) are
   architecture-neutral. Blockers are `pylond`'s TSC usage and the
   `tsc`-denominated ABI fields, which need a counter abstraction (`CNTVCT_EL0`).
@@ -615,7 +615,13 @@ forced park, which is honest about the current state, and the metrics show it.
   and `in_critical_section` gets no hooks (§4.7). `vcpu_is_preempted`
   (§4.6, item 6) still needs a guest kernel change (#188).
 - **Q4:** Whether the MSHV backend turns signal-interrupted runs into
-  `VmExit::Ignore`.
+  `VmExit::Ignore`. **Answered (2027-01-01) by reading the code, not by a run
+  on an MSHV host (#65):** yes. In Linux 7.3's `mshv_root_main.c`, a signal
+  ends `MSHV_RUN_VP` with `EINTR` under both the hypervisor's scheduler and
+  the root scheduler, and `MshvVcpu::run` returns `VmExit::Ignore` for it.
+  Under the hypervisor's scheduler, if the vCPU already has an intercept in
+  flight, the ioctl returns that instead. The vCPU loop makes its park
+  decision after either.
 - **Q5:** The VMM reconnect protocol after a `pylond` restart. **Answered
   (2026-11-14)** by `spec/10-pylond-restart.md` (#60).
 - **Q6:** Whether `FORCE_HANDOFF_US = 50` is right, or whether it should be

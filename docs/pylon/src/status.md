@@ -135,7 +135,7 @@ The next release is `v0.0.14` ([milestone](https://github.com/CMKL-APEX/pylon/mi
 |---|---|
 | Measure what ends parks on x86_64; cut the wake-latency tail that remains. | [#52](https://github.com/CMKL-APEX/pylon/issues/52) |
 | Get a PCI ID. | [#64](https://github.com/CMKL-APEX/pylon/issues/64) |
-| MSHV: check that a signal-interrupted run returns cleanly. | [#65](https://github.com/CMKL-APEX/pylon/issues/65) |
+| MSHV: run Pylon on a host. From the code, a signal-interrupted run returns cleanly. | [#65](https://github.com/CMKL-APEX/pylon/issues/65) |
 
 [Enhancements](developer-guide/enhancements.md) explains the design of
 the cooperative path.
