@@ -136,6 +136,14 @@ refused only while the earlier registration's session is open (or,
 without a session, while its VMM runs). The destination's retry of a
 taken `vm_id` (§3.2) covers an older `pylond`.
 
+So on one host the destination's registration replaces the source's
+before a prune removes it, and the engine never sees the `vm_id` leave.
+Up to v0.0.13 it then kept the source's cores assigned to vCPUs of the
+destination that it had never woken: a busy VM stayed at 0 cores, even
+after a reboot, and so did a source that registered again after a failed
+migration (#192). The engine now records which registration a core was
+assigned to, and takes the core back once that registration is replaced.
+
 ### 3.5 The counter rate must match
 
 On x86_64 with KVM, restoring a vCPU of a Pylon VM compares the saved
@@ -253,6 +261,8 @@ was migrated 40 s after it booted.
   so the restore of implementation ID registers that #166 skips wasn't
   exercised.
 - **Not run on aarch64:** `park=vmm` and V4.
+- **These runs missed #192** (§3.4). Their load slept half the time, so
+  the VM gave the source's cores back by itself.
 
 ### 9.2 x86_64: one AMD EPYC host
 

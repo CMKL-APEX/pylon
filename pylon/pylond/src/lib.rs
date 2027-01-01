@@ -550,6 +550,7 @@ pub struct VmStatsResponse {
 #[derive(Debug)]
 struct VmHandleInner {
     vm_id: u64,
+    registration: u64,
     num_vcpus: u32,
     min_cores: AtomicU32,
     max_cores: AtomicU32,
@@ -667,9 +668,12 @@ impl VmHandle {
                 .map_err(Error::Io)?
         };
 
+        static NEXT_REGISTRATION: AtomicU64 = AtomicU64::new(1);
+
         let handle = Self {
             inner: Arc::new(VmHandleInner {
                 vm_id: req.vm_id,
+                registration: NEXT_REGISTRATION.fetch_add(1, Ordering::Relaxed),
                 num_vcpus: req.num_vcpus,
                 min_cores: AtomicU32::new(req.min_cores),
                 max_cores: AtomicU32::new(req.max_cores),
@@ -714,6 +718,13 @@ impl VmHandle {
     #[inline]
     pub fn vm_id(&self) -> u64 {
         self.inner.vm_id
+    }
+
+    /// Tells this registration from an earlier one of the same `vm_id`, such as the source's
+    /// when a live migration's destination registers. Never 0.
+    #[inline]
+    pub fn registration(&self) -> u64 {
+        self.inner.registration
     }
 
     #[inline]
@@ -2443,6 +2454,107 @@ mod tests {
             engine.core_state(2),
             CoreState::Assigned { vm_id: 1, vcpu: 3 }
         );
+    }
+
+    /// Registers `vm` again, with the same shared memory, as after a failed live migration.
+    fn register_again(vm: &TestVmRig) -> VmHandle {
+        let clone = |fds: &[OwnedFd]| fds.iter().map(|fd| fd.try_clone().unwrap()).collect();
+        VmHandle::new(
+            &vm.req,
+            vm.shm_fd.try_clone().unwrap(),
+            clone(&vm.kick_fds),
+            clone(&vm.wake_fds),
+        )
+        .unwrap()
+    }
+
+    /// A live migration on one host: the destination registers the `vm_id` with its own page
+    /// before the source's entry is pruned. The source's core isn't the destination's, whose
+    /// vCPU has to be woken for one.
+    #[test]
+    fn test_plane2_replaced_registration_gives_its_cores_back() {
+        let snapshot: Arc<VmSnapshot> = Arc::new(ArcSwap::from_pointee(Vec::new()));
+        let pcpu_owners = Arc::new(PcpuOwnerTable::new_in_memory());
+        let mut engine = test_engine(Arc::clone(&snapshot), Arc::clone(&pcpu_owners), &[2]);
+        let assigned = CoreState::Assigned { vm_id: 1, vcpu: 0 };
+
+        let source = build_test_vm(1, 1, 0, 1, 1);
+        let telemetry = &source.handle.shared_page().telemetry;
+        telemetry.runnable_threads.store(1, Ordering::Release);
+        ControlPlane::publish_vm_handle(&snapshot, source.handle.clone());
+        engine.poll_once(1_000);
+        assert_eq!(engine.core_state(2), assigned);
+
+        // The destination wants no core yet.
+        let destination = build_test_vm(1, 1, 0, 1, 1);
+        ControlPlane::publish_vm_handle(&snapshot, destination.handle.clone());
+        engine.poll_once(2_000);
+        assert_eq!(engine.core_state(2), CoreState::Idle);
+        assert_eq!(pcpu_owners.read_owner(2), (0, 0));
+
+        let telemetry = &destination.handle.shared_page().telemetry;
+        telemetry.runnable_threads.store(1, Ordering::Release);
+        engine.poll_once(3_000);
+        assert_eq!(engine.core_state(2), assigned);
+        assert_eq!(
+            read_eventfd(destination.wake_fds[0].as_raw_fd()).unwrap(),
+            1
+        );
+
+        // It fails, and the source registers again. Its page still has the core from before.
+        let slot = &source.handle.host_page().vcpus[0];
+        assert_eq!(slot.assigned_pcpu.load(Ordering::Acquire), 2);
+        assert_eq!(read_eventfd(source.wake_fds[0].as_raw_fd()).unwrap(), 1);
+        ControlPlane::publish_vm_handle(&snapshot, register_again(&source));
+        engine.poll_once(4_000);
+        assert_eq!(engine.core_state(2), assigned);
+        assert_eq!(read_eventfd(source.wake_fds[0].as_raw_fd()).unwrap(), 1);
+    }
+
+    /// A revocation ends when either VM registers again, and leaves no vCPU marked as having
+    /// the core: such a vCPU would never be given one.
+    #[test]
+    fn test_plane2_replaced_registration_ends_its_revocation() {
+        for replaced in [1u64, 2] {
+            let snapshot: Arc<VmSnapshot> = Arc::new(ArcSwap::from_pointee(Vec::new()));
+            let pcpu_owners = Arc::new(PcpuOwnerTable::new_in_memory());
+            let mut engine = test_engine(Arc::clone(&snapshot), pcpu_owners, &[2]);
+
+            let vms = [1, 2].map(|vm_id| build_test_vm(vm_id, 1, 0, 1, 1));
+            for vm in &vms {
+                ControlPlane::publish_vm_handle(&snapshot, vm.handle.clone());
+                vm.handle.set_assigned_pcpu(0, 2);
+            }
+            vms[0].handle.host_page().vcpus[0]
+                .state
+                .store(VCPU_STATE_RUNNING, Ordering::Release);
+            engine.set_core_state(
+                2,
+                CoreState::Revoking {
+                    donor_vm_id: 1,
+                    donor_vcpu: 0,
+                    recipient_vm_id: 2,
+                    recipient_vcpu: 0,
+                    deadline_tsc: u64::MAX,
+                },
+            );
+            engine.poll_once(1_000);
+            assert!(matches!(engine.core_state(2), CoreState::Revoking { .. }));
+
+            let again = register_again(&vms[replaced as usize - 1]);
+            ControlPlane::publish_vm_handle(&snapshot, again);
+            engine.poll_once(2_000);
+            assert_eq!(engine.core_state(2), CoreState::Idle, "VM {replaced}");
+            for vm in &vms {
+                let slot = &vm.handle.host_page().vcpus[0];
+                assert_eq!(
+                    slot.assigned_pcpu.load(Ordering::Acquire),
+                    PCPU_UNASSIGNED,
+                    "VM {replaced} registered again, vCPU of VM {}",
+                    vm.req.vm_id
+                );
+            }
+        }
     }
 
     #[test]

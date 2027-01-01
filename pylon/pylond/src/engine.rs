@@ -454,6 +454,11 @@ pub struct MatrixEngine {
     vm_snapshot: Arc<VmSnapshot>,
     pcpu_owners: Arc<PcpuOwnerTable>,
     core_states: [CoreState; MAX_PCPUS],
+    /// The registration (`VmHandle::registration`) of the VM an `Assigned` core belongs to, or
+    /// a `Revoking` core's donor.
+    core_registration: [u64; MAX_PCPUS],
+    /// The registration of a `Revoking` core's recipient.
+    recipient_registration: [u64; MAX_PCPUS],
     managed_pcpus: [bool; MAX_PCPUS],
     eval_buf: [VmDemandEval; MAX_TRACKED_VMS],
     core_last_metered_tsc: [u64; MAX_PCPUS],
@@ -555,6 +560,8 @@ impl MatrixEngine {
             vm_snapshot,
             pcpu_owners,
             core_states: [CoreState::Idle; MAX_PCPUS],
+            core_registration: [0; MAX_PCPUS],
+            recipient_registration: [0; MAX_PCPUS],
             managed_pcpus,
             eval_buf: [VmDemandEval::EMPTY; MAX_TRACKED_VMS],
             core_last_metered_tsc: [0; MAX_PCPUS],
@@ -717,8 +724,29 @@ impl MatrixEngine {
         }
     }
 
+    /// Sets a core's state, for the VMs' current registrations.
     pub fn set_core_state(&mut self, pcpu_id: usize, state: CoreState) {
         if pcpu_id < MAX_PCPUS {
+            let vms = self.vm_snapshot.load();
+            let registration = |vm_id| {
+                vms.iter()
+                    .find(|vm| vm.vm_id() == vm_id)
+                    .map_or(0, VmHandle::registration)
+            };
+            match state {
+                CoreState::Idle => {}
+                CoreState::Assigned { vm_id, .. } => {
+                    self.core_registration[pcpu_id] = registration(vm_id);
+                }
+                CoreState::Revoking {
+                    donor_vm_id,
+                    recipient_vm_id,
+                    ..
+                } => {
+                    self.core_registration[pcpu_id] = registration(donor_vm_id);
+                    self.recipient_registration[pcpu_id] = registration(recipient_vm_id);
+                }
+            }
             self.core_states[pcpu_id] = state;
             self.core_last_metered_tsc[pcpu_id] = 0;
             self.woken_grant_tsc[pcpu_id] = 0;
@@ -1156,6 +1184,7 @@ impl MatrixEngine {
         };
         self.pcpu_owners.write_owner(pcpu, tid, flags);
         let _ = self.pcpu_owners.kick(pcpu);
+        self.core_registration[pcpu] = vm.registration();
         self.assigned_tsc[pcpu] = now_tsc;
         self.assigned_yield_count[pcpu] = host.yield_count.load(Ordering::Acquire);
         self.assigned_running[pcpu] = running;
@@ -1271,11 +1300,14 @@ impl MatrixEngine {
     fn reclaim_idle_assigned_cores(&mut self, vms: &[VmHandle], vm_count: usize, now_tsc: u64) {
         let mut pcpu = 0usize;
         while pcpu < MAX_PCPUS {
-            // A VM whose registration was removed (its VMM exited) gives its cores back.
+            // A registration that ended gives its cores back: the VMM exited, or the VM
+            // registered again, as after a live migration on this host. The new registration's
+            // vCPUs were never woken for them.
             if self.managed_pcpus[pcpu]
-                && let CoreState::Assigned { vm_id, .. } = self.core_states[pcpu]
-                && !vms.iter().any(|vm| vm.vm_id() == vm_id)
+                && let CoreState::Assigned { vm_id, vcpu } = self.core_states[pcpu]
+                && Self::find_registration(vms, vm_id, self.core_registration[pcpu]).is_none()
             {
+                Self::release_vcpu(vms, vm_id, vcpu, pcpu);
                 self.core_states[pcpu] = CoreState::Idle;
                 self.pcpu_owners.write_owner(pcpu, 0, 0);
                 self.core_last_metered_tsc[pcpu] = 0;
@@ -1485,8 +1517,13 @@ impl MatrixEngine {
                 deadline_tsc,
             } = self.core_states[pcpu]
             {
-                let donor_vm = Self::find_vm(vms, vm_count, donor_vm_id);
-                let recipient_vm = Self::find_vm(vms, vm_count, recipient_vm_id);
+                let donor_vm =
+                    Self::find_registration(vms, donor_vm_id, self.core_registration[pcpu]);
+                let recipient_vm = Self::find_registration(
+                    vms,
+                    recipient_vm_id,
+                    self.recipient_registration[pcpu],
+                );
 
                 if let (Some(donor), Some(recipient)) = (donor_vm, recipient_vm) {
                     let donor_slot = &donor.host_page().vcpus[donor_vcpu as usize];
@@ -1578,11 +1615,11 @@ impl MatrixEngine {
                         }
                     }
                 } else {
-                    // One side is gone: drop the revocation and release the recipient's
-                    // reservation so it can be matched again.
-                    if let Some(recipient) = recipient_vm {
-                        recipient.set_assigned_pcpu(recipient_vcpu as usize, PCPU_UNASSIGNED);
-                    }
+                    // One side is gone: drop the revocation and release both vCPUs so they can
+                    // be matched again. A donor that hasn't parked yet still does
+                    // (`signal_orphaned_donors`).
+                    Self::release_vcpu(vms, donor_vm_id, donor_vcpu, pcpu);
+                    Self::release_vcpu(vms, recipient_vm_id, recipient_vcpu, pcpu);
                     self.core_states[pcpu] = CoreState::Idle;
                     self.pcpu_owners.write_owner(pcpu, 0, 0);
                     self.core_last_metered_tsc[pcpu] = 0;
@@ -1953,6 +1990,7 @@ impl MatrixEngine {
                     recipient_vcpu,
                     deadline_tsc,
                 };
+                self.recipient_registration[donor_pcpu] = recipient_vm.registration();
                 // Phase 2 ran before this revocation existed.
                 self.note_deadline(deadline_tsc, now_tsc);
                 self.revoke_requested_tsc[donor_pcpu] = now_tsc;
@@ -2228,6 +2266,23 @@ impl MatrixEngine {
         }
 
         best.map(|(pick, ..)| pick)
+    }
+
+    /// The VM `vm_id`, if `registration` is still its current one.
+    fn find_registration(vms: &[VmHandle], vm_id: u64, registration: u64) -> Option<&VmHandle> {
+        vms.iter()
+            .find(|vm| vm.vm_id() == vm_id && vm.registration() == registration)
+    }
+
+    /// Makes `vcpu` of `vm_id`, if registered, free for a core again if its page says it has
+    /// `pcpu`. A VM that registers again with the same page can have that from before.
+    fn release_vcpu(vms: &[VmHandle], vm_id: u64, vcpu: u8, pcpu: usize) {
+        if let Some(vm) = vms.iter().find(|vm| vm.vm_id() == vm_id)
+            && let Some(slot) = vm.host_page().vcpus.get(vcpu as usize)
+            && slot.assigned_pcpu.load(Ordering::Acquire) as usize == pcpu
+        {
+            vm.set_assigned_pcpu(vcpu as usize, PCPU_UNASSIGNED);
+        }
     }
 
     #[inline]
