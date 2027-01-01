@@ -2411,6 +2411,27 @@ mod tests {
         assert_eq!(read_eventfd(vm.wake_fds[3].as_raw_fd()).unwrap(), 1);
     }
 
+    /// Of two vCPUs with due timers, the one parked longest gets the core, whatever its number:
+    /// the lower one would otherwise get every core while it leaves its timer due (#197).
+    #[test]
+    fn test_plane2_park_timer_goes_to_the_vcpu_parked_longest() {
+        let vm = build_test_vm(1, 4, 0, 4, 1);
+        for (vcpu, parked_at) in [(1, 3_000), (3, 2_000)] {
+            vm.handle.host_page().vcpus[vcpu]
+                .park_timer_deadline_tsc
+                .store(1_000, Ordering::Release);
+            vm.handle.shared_page().vcpus[vcpu]
+                .last_yield_tsc
+                .store(parked_at, Ordering::Release);
+        }
+        let pick = || MatrixEngine::select_parked_vcpu(&vm.handle, 5_000);
+        assert_eq!(pick(), Some(3));
+        vm.handle.shared_page().vcpus[3]
+            .last_yield_tsc
+            .store(4_000, Ordering::Release);
+        assert_eq!(pick(), Some(1));
+    }
+
     /// A VM parked in the VMM that holds a core and wants no more gets an idle one for a vCPU
     /// whose timer is due (#195): the task it would wake isn't in `runnable_threads`.
     #[test]

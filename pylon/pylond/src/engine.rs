@@ -1015,7 +1015,10 @@ impl MatrixEngine {
 
     /// Selects a parked vCPU (`VCPU_STATE_PARKED`) for `vm`, checking `stranded_work_bitmap`
     /// first via `trailing_zeros()` (`tzcnt`), then a vCPU whose timer is due at `now_tsc`
-    /// (`park_timer_deadline_tsc`), before scanning remaining vCPU slots.
+    /// (`park_timer_deadline_tsc`), before scanning remaining vCPU slots. Of several due ones
+    /// in a VM that parks in the VMM, the one parked longest goes first: one that spins on
+    /// another vCPU leaves its own timer due, and would otherwise keep the other from ever
+    /// running.
     #[inline]
     pub fn select_parked_vcpu(vm: &VmHandle, now_tsc: u64) -> Option<u8> {
         if let Some(vcpu) = Self::take_stranded_vcpu(vm) {
@@ -1025,17 +1028,27 @@ impl MatrixEngine {
         let host_page = vm.host_page();
         let num_vcpus = (vm.num_vcpus() as usize).min(MAX_VCPUS);
         let mut first_parked = None;
+        let mut longest_due: Option<(u64, u8)> = None;
         let mut idx = 0usize;
         while idx < num_vcpus {
             if Self::is_unassigned_parked(&host_page.vcpus[idx]) {
                 if Self::park_timer_due(&host_page.vcpus[idx], now_tsc) {
-                    return Some(idx as u8);
+                    if vm.wake_by_signal() {
+                        return Some(idx as u8);
+                    }
+                    // The guest can write this, which only reorders its own vCPUs.
+                    let parked_at = vm.shared_page().vcpus[idx]
+                        .last_yield_tsc
+                        .load(Ordering::Relaxed);
+                    if longest_due.is_none_or(|(longest_at, _)| parked_at < longest_at) {
+                        longest_due = Some((parked_at, idx as u8));
+                    }
                 }
                 first_parked = first_parked.or(Some(idx as u8));
             }
             idx += 1;
         }
-        first_parked
+        longest_due.map(|(_, vcpu)| vcpu).or(first_parked)
     }
 
     /// Takes the lowest free parked vCPU of `vm` with guest tasks queued behind it
