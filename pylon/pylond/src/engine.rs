@@ -1069,13 +1069,14 @@ impl MatrixEngine {
         deadline != 0 && now_tsc >= deadline
     }
 
-    /// Whether any of `vm`'s unassigned parked vCPUs has a timer due at `now_tsc`.
+    /// How many of `vm`'s unassigned parked vCPUs have a timer due at `now_tsc`.
     #[inline]
-    fn any_park_timer_due(vm: &VmHandle, now_tsc: u64) -> bool {
+    fn due_park_timers(vm: &VmHandle, now_tsc: u64) -> u32 {
         let num_vcpus = (vm.num_vcpus() as usize).min(MAX_VCPUS);
         vm.host_page().vcpus[..num_vcpus]
             .iter()
-            .any(|host| Self::is_unassigned_parked(host) && Self::park_timer_due(host, now_tsc))
+            .filter(|host| Self::is_unassigned_parked(host) && Self::park_timer_due(host, now_tsc))
+            .count() as u32
     }
 
     /// The earliest park timer of `vm`'s unassigned parked vCPUs still ahead of `now_tsc`.
@@ -1406,6 +1407,12 @@ impl MatrixEngine {
             // A long wake waits like the head of the guest's run queue.
             let head_wait = head_wait.max(woken.longest_cycles);
 
+            if !vm.wake_by_signal()
+                && let Some(deadline) = Self::next_park_timer(vm, now_tsc)
+            {
+                self.note_deadline(deadline, now_tsc);
+            }
+
             let mut zero_core_wakeup = false;
             if committed_cores == 0 {
                 let next_timer_tsc =
@@ -1416,12 +1423,9 @@ impl MatrixEngine {
                 // guest re-arms its timer without the VMM seeing it.
                 let timer_expired = !vm.wake_by_signal()
                     && ((next_timer_tsc != 0 && now_tsc >= next_timer_tsc)
-                        || Self::any_park_timer_due(vm, now_tsc));
+                        || Self::due_park_timers(vm, now_tsc) > 0);
                 if !vm.wake_by_signal() {
                     self.note_deadline(next_timer_tsc, now_tsc);
-                    if let Some(deadline) = Self::next_park_timer(vm, now_tsc) {
-                        self.note_deadline(deadline, now_tsc);
-                    }
                 }
                 let rx_cons = page.telemetry.rx_ring_cons_idx.load(Ordering::Relaxed);
                 let rx_pending = vm.host_rx_doorbell() > rx_cons;
@@ -1889,6 +1893,35 @@ impl MatrixEngine {
 
         for order_idx in 0..vm_count {
             self.match_vm(vms, vm_count, order_idx, now_tsc);
+        }
+        self.match_due_park_timers(vms, vm_count, now_tsc);
+    }
+
+    /// Gives a spare core to each parked vCPU whose timer is due, in a VM that holds a core and
+    /// has no unmet demand. A vCPU parked in the VMM can't take its timer interrupt without a
+    /// core, and the task the timer would wake isn't in `runnable_threads`: nothing else would
+    /// ask for the core (#195).
+    ///
+    /// Runs after every VM's demand, and isn't part of `desired_cores` outside this pass: the
+    /// timer stays due until a core is spare, and the VM would meanwhile seem to want the cores
+    /// it doesn't use.
+    fn match_due_park_timers(&mut self, vms: &[VmHandle], vm_count: usize, now_tsc: u64) {
+        for order_idx in 0..vm_count {
+            let eval = self.eval_buf[order_idx];
+            let vm = &vms[eval.vm_idx];
+            if vm.wake_by_signal() || eval.committed_cores() == 0 || eval.needed_cores() > 0 {
+                continue;
+            }
+            let due = Self::due_park_timers(vm, now_tsc);
+            if due == 0 {
+                continue;
+            }
+            self.eval_buf[order_idx].desired_cores =
+                (eval.committed_cores() + due).min(vm.max_cores());
+            self.eval_buf[order_idx].spare_only = true;
+            self.match_vm(vms, vm_count, order_idx, now_tsc);
+            self.eval_buf[order_idx].desired_cores = eval.desired_cores;
+            self.eval_buf[order_idx].spare_only = eval.spare_only;
         }
     }
 
