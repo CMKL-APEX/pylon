@@ -9,7 +9,8 @@
 # the host CPU the VMs' threads used in that window (plus pylond's, shown
 # apart). The last column compares each system with upstream sharing the
 # CPUs: each VM's work over upstream's median for that VM, averaged over the
-# two VMs, median of runs.
+# two VMs, median of runs. It leaves out runs where the kernel disabled
+# scx_pylon partway; the scx_pylon column shows those as DISABLED.
 # Usage: summarize.py <out>
 
 import pathlib
@@ -40,8 +41,8 @@ def fmt(x):
 
 def main(out):
     out = pathlib.Path(out)
-    print("| Scenario | System | VM 1 | VM 2 | VM CPUs | pylond CPUs | Lockups | vs upstream |")
-    print("|---|---|---|---|---|---|---|---|")
+    print("| Scenario | System | VM 1 | VM 2 | VM CPUs | pylond CPUs | Lockups | scx_pylon | vs upstream |")
+    print("|---|---|---|---|---|---|---|---|---|")
     for scenario in sorted(p for p in out.iterdir() if p.is_dir()):
         runs = {}
         for run in sorted(scenario.iterdir()):
@@ -73,13 +74,16 @@ def main(out):
             vmcpu = ", ".join(f"{float(r.get('cpu_vm1', 'nan')) + float(r.get('cpu_vm2', 'nan')):.2f}" for r in rs)
             pcpu = ", ".join(r.get("cpu_pylond", "-") for r in rs)
             lock = ", ".join(r.get("lockups", "?") for r in rs)
+            scx = ", ".join(r.get("scx_pylon", "?") for r in rs) if system == "pylon" else "-"
             rel = []
             for r in rs:
+                if r.get("scx_pylon") == "DISABLED":
+                    continue
                 parts = [float(r[vm]["ops_per_s"]) / base[vm] for vm in base if "ops_per_s" in r.get(vm, {})]
                 if parts and len(parts) == len(base):
                     rel.append(sum(parts) / len(parts))
             vs = f"{statistics.median(rel):.2f}x" if rel else "-"
-            print(f"| {scenario.name} | {system} | {cells[0]} | {cells[1]} | {vmcpu} | {pcpu} | {lock} | {vs} |")
+            print(f"| {scenario.name} | {system} | {cells[0]} | {cells[1]} | {vmcpu} | {pcpu} | {lock} | {scx} | {vs} |")
 
 
 if __name__ == "__main__":
