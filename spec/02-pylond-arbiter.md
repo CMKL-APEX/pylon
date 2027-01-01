@@ -28,6 +28,7 @@ For each registered `VmHandle`:
    - Check if `now_tsc >= guest_to_host_tsc(telemetry.next_timer_tsc.load(Relaxed))`, or if any free parked vCPU's `park_timer_deadline_tsc` (host TSC, written by the VMM) is non-zero and has passed.
    - Check if the host-side vDPA/virtio RX doorbell counter has advanced past `telemetry.rx_ring_cons_idx.load(Relaxed)`. Nothing advances that counter, and nothing is planned to (#57); a VM that parks inside KVM is woken by the interrupt instead (spec 08 §7.8).
    - If either is true, immediately mark the VM as requiring at least 1 physical core with maximum urgency.
+   - A VM that parks in the VMM, holds a core and has no unmet demand gets no wakeup here. After Phase 3 has served every VM's demand, each of its free parked vCPUs whose `park_timer_deadline_tsc` has passed may take a spare core: an idle one, or one held for 1 s by a VM that wants none (#195). These timers aren't part of the VM's desired cores.
 4. **Stranded Work Preference:** When selecting which parked `vCPU_i` to wake for a VM, always check `telemetry.stranded_work_bitmap.load(Acquire)` first (`tzcnt` on the bitmap) so vCPUs holding local runqueue work or RCU callbacks are woken before fresh vCPUs. Next, prefer a vCPU whose `park_timer_deadline_tsc` has passed, since its timer interrupt can't fire while it is parked.
 
 ### Phase 2: Progress In-Flight Revocations

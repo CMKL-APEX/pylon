@@ -96,6 +96,12 @@ But:
   §7.8). With `park=vmm`, packets don't wake a VM with no core, and its
   network goes silent: nothing on the host feeds the receive doorbell.
   That isn't planned ([#57](https://github.com/CMKL-APEX/pylon/issues/57)).
+- **Timers with `park=vmm`.** When a VM holds a core, a due timer on one
+  of its parked vCPUs is served only with a spare core: an idle one, or
+  one that another VM has held for 1 s and doesn't want. Until there is
+  one, or when the VM is at its `max_cores`, tasks sleeping on that vCPU
+  don't wake ([#195](https://github.com/CMKL-APEX/pylon/issues/195)).
+  Inside KVM, KVM fires the timer itself.
 - **Critical sections.** Nothing writes `in_critical_section`, so donor
   selection can't avoid lock holders. This isn't planned: on aarch64,
   parking far fewer vCPUs inside critical sections gave no measurable

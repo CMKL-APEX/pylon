@@ -256,6 +256,17 @@ that order, while it needs more cores (desired minus committed):
 3. **Preemption path.** Otherwise choose a donor with
    `select_donor_pcpu`, or stop matching for this VM if there's none.
 
+**Due timers.** After every VM's demand, the engine looks at each VM
+that parks in the VMM, holds a core and needs no more. A parked vCPU of
+such a VM can't take its timer interrupt without a core, and the task
+the timer would wake isn't in `runnable_threads`. So each free vCPU
+whose `park_timer_deadline_tsc` has passed gets one more core, within
+`max_cores`, but only a spare one, as for a woken vCPU (`spare_only`).
+Without this, such tasks never woke, even with idle CPUs
+([#195](https://github.com/CMKL-APEX/pylon/issues/195)). The timers don't
+count in the VM's desired cores, so other VMs can still take the cores
+it doesn't use. With no spare core, the timer waits.
+
 ### Donor selection
 
 A CPU `Assigned` to another VM is an eligible donor if:
