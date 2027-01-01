@@ -127,10 +127,15 @@ maps the page, and allocates one MSI-X vector per vCPU.
   `pylon-guest-agent` maps it instead of `/dev/mem`. The agent has been
   telemetry-only since S3.
 
-Still to do: keeping `in_critical_section` up to date, and making other
-vCPUs treat parked ones as preempted. Neither can be done from a module;
-both need guest kernel changes (spec 06 Q3,
-[#56](https://github.com/CMKL-APEX/pylon/issues/56)).
+Two parts of the design aren't built:
+
+- **Reporting critical sections** (`in_critical_section`) isn't planned.
+  In a compute load, nearly all forced parks inside the guest kernel come
+  from the kick itself, which sends the guest through its scheduler. A
+  prototype that avoided most of them on aarch64 made the guests no
+  faster (spec 06 §4.7, [#56](https://github.com/CMKL-APEX/pylon/issues/56)).
+- **Making other vCPUs treat parked ones as preempted** needs a guest
+  kernel change ([#188](https://github.com/CMKL-APEX/pylon/issues/188)).
 
 ## Implementation steps
 
@@ -140,7 +145,7 @@ both need guest kernel changes (spec 06 Q3,
 | S2 | `pylond`: stop writing `state`; `SO_PEERCRED`; `tgkill` on deadline; wait for `PARKED`; latency metric. **Done.** | P5, P6 (`pylond`'s part) |
 | S3 | Guest agent telemetry-only; ABI version 2. **Done.** | P4, P6 |
 | S4 | The `pylon-kick` device; the VMM's kick `eventfd`s become its MSI-X notifiers (since #170, `pylond` gets the device's own irqfds instead). **Done.** | P1 |
-| S5 | The `pv-pylon` kernel module. **Done** (spec 06 §4.6 items 1–4), except critical sections and `vcpu_is_preempted` ([#56](https://github.com/CMKL-APEX/pylon/issues/56)). | — |
+| S5 | The `pv-pylon` kernel module. **Done** (spec 06 §4.6 items 1–4), except critical sections (not planned, [#56](https://github.com/CMKL-APEX/pylon/issues/56)) and `vcpu_is_preempted` ([#188](https://github.com/CMKL-APEX/pylon/issues/188)). | — |
 | S6 | End-to-end latency: kick to `PARKED`, and revocation to recipient running. **Not started** ([#53](https://github.com/CMKL-APEX/pylon/issues/53)). | — |
 
 S1–S5 have landed. With `pv-pylon` loaded, a revoked vCPU parks itself.
@@ -240,8 +245,8 @@ These are from spec 06 §10:
   KVM ([above](#parking-inside-kvm-spec-08)), the default on x86_64
   KVM hosts.
 - **Q3.** The minimum guest kernel version, and where to hook
-  `in_critical_section`. `pv-pylon` builds against Linux 6.3 and later;
-  the hook points are open
+  `in_critical_section`. *Answered:* Linux 6.3, which `pv-pylon` needs,
+  and no hooks: critical sections won't be reported
   ([#56](https://github.com/CMKL-APEX/pylon/issues/56)).
 - **Q4.** Whether MSHV reports a signal-interrupted run the way KVM does
   ([#65](https://github.com/CMKL-APEX/pylon/issues/65)).

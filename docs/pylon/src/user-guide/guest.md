@@ -105,9 +105,10 @@ The module needs Linux 6.3 or later. It has been run on Ubuntu 6.8 and
   so demand reaches `pylond` milliseconds late, and Pylon's microsecond
   handoff needs it sooner.
 - **No critical-section or preemption reporting.** `pv-pylon` doesn't
-  yet report kernel critical sections, and doesn't make other vCPUs
-  treat a parked vCPU as preempted. Both need guest kernel changes, not
-  just a module.
+  report kernel critical sections, and there are no plans to
+  ([#56](https://github.com/CMKL-APEX/pylon/issues/56)). It also doesn't
+  make other vCPUs treat a parked vCPU as preempted, which needs a guest
+  kernel change ([#188](https://github.com/CMKL-APEX/pylon/issues/188)).
 - **The cooperative park is slow.** On the hosts tested so far it is
   slower than `pylond`'s 8 µs grace period. Until the latency work
   (S6), many revocations still end in a forced park.
