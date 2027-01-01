@@ -143,8 +143,8 @@ which a later sweep would act with no input changed:
 - per orphaned donor and unwoken recipient: the next re-signal;
 - per woken vCPU not yet long: `since_tsc + WOKEN_DEMAND_US`;
 - per woken grant: `granted + WOKEN_GRANT_HOLD_US`;
-- per VM with no core: `next_timer_tsc` and each
-  `park_timer_deadline_tsc`;
+- per VM that parks in the VMM: each `park_timer_deadline_tsc` and,
+  with no core, `next_timer_tsc`;
 - per VM that can't take a core yet: its `floor_preempt_tsc +
   FLOOR_PREEMPT_INTERVAL_US`, its `share_gain_tsc +
   SHARE_ROTATION_US`, the `SPARE_CORE_TENURE_US` of the cores it would
