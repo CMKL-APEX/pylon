@@ -1676,8 +1676,8 @@ mod tests {
     use crate::control::{ControlPlane, send_policy_update, send_registration};
     use crate::engine::{
         FLOOR_PREEMPT_INTERVAL_US, FORCE_HANDOFF_US, MatrixEngine, REVOKE_GRACE_PERIOD_US,
-        REVOKE_RESIGNAL_US, SHARE_ROTATION_US, SPARE_CORE_TENURE_US, Wait, calibrate_tsc_khz,
-        detect_timed_wait, pause_cycles, read_tsc,
+        REVOKE_RESIGNAL_US, SHARE_ROTATION_US, SPARE_CORE_TENURE_US, TIMER_GRANT_HOLD_US, Wait,
+        calibrate_tsc_khz, detect_timed_wait, pause_cycles, read_tsc,
     };
 
     /// Counter rate of the test VMs' pages and engines: tick values in the tests assume it, and
@@ -2430,6 +2430,52 @@ mod tests {
             .last_yield_tsc
             .store(4_000, Ordering::Release);
         assert_eq!(pick(), Some(1));
+    }
+
+    /// A VM parked in the VMM keeps the core a due timer got it for `TIMER_GRANT_HOLD_US`, even
+    /// if its guest agent reports no demand. The busy donor used to take it back in the next
+    /// sweep, before the guest handled the timer, and the two traded it nonstop (#197).
+    #[test]
+    fn test_plane2_park_timer_keeps_its_core_from_a_busy_vm_for_a_while() {
+        let snapshot: Arc<VmSnapshot> = Arc::new(ArcSwap::from_pointee(Vec::new()));
+        let pcpu_owners = Arc::new(PcpuOwnerTable::new_in_memory());
+        let mut engine = test_engine(Arc::clone(&snapshot), pcpu_owners, &[2, 3]);
+        let donor = build_test_vm(1, 2, 0, 2, 1);
+        let vm = build_test_vm(2, 2, 0, 2, 1);
+        want_cores(&donor, 2);
+        ControlPlane::publish_vm_handle(&snapshot, donor.handle.clone());
+        ControlPlane::publish_vm_handle(&snapshot, vm.handle.clone());
+        engine.poll_once(1_000);
+        for slot in &donor.handle.host_page().vcpus[..2] {
+            assert_ne!(slot.assigned_pcpu.load(Ordering::Acquire), PCPU_UNASSIGNED);
+            slot.state.store(VCPU_STATE_RUNNING, Ordering::Release);
+        }
+
+        let slot = &vm.handle.host_page().vcpus[1];
+        slot.park_timer_deadline_tsc.store(2_000, Ordering::Release);
+        engine.poll_once(2_000);
+        assert_eq!(revocation(&engine), Some((1, 2, 1)));
+        let parking = donor.handle.host_page().vcpus[..2]
+            .iter()
+            .find(|slot| slot.revoke_requested.load(Ordering::Acquire) == 1)
+            .unwrap();
+        parking.revoke_requested.store(0, Ordering::Release);
+        parking.yield_count.fetch_add(1, Ordering::Relaxed);
+        parking.state.store(VCPU_STATE_PARKED, Ordering::Release);
+        engine.poll_once(3_000);
+        assert_ne!(slot.assigned_pcpu.load(Ordering::Acquire), PCPU_UNASSIGNED);
+        slot.park_timer_deadline_tsc.store(0, Ordering::Release);
+        slot.state.store(VCPU_STATE_RUNNING, Ordering::Release);
+
+        let telemetry = &vm.handle.shared_page().telemetry;
+        telemetry.guest_heartbeat.fetch_add(1, Ordering::Release);
+        let hold = TIMER_GRANT_HOLD_US * TEST_TSC_KHZ / 1000;
+        engine.poll_once(4_000);
+        assert_eq!(engine.next_deadline_tsc(), 2_000 + hold);
+        engine.poll_once(1_999 + hold);
+        assert_eq!(revocation(&engine), None);
+        engine.poll_once(2_000 + hold);
+        assert!(matches!(revocation(&engine), Some((2, 1, _))));
     }
 
     /// A VM parked in the VMM that holds a core and wants no more gets an idle one for a vCPU
