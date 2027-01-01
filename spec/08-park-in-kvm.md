@@ -708,7 +708,9 @@ shadow state (`KVM_GET_VCPU_EVENTS`) at each park. Over 332 parks in a
 bursty and an idle P2 run, 184 of them forced, none was inside a shadow.
 That doesn't rule out a rare case, but nothing here needs a check for
 it. Of the 320 parks that weren't boot parks, 300 ended by the bound of
-§3.6 rather than by a wake.
+§3.6 rather than by a wake, as the VMM saw it. An interrupt that wakes
+an x86_64 vCPU causes no exit, so that count probably includes vCPUs
+that were already awake when the bound passed (§7.7).
 
 ### 7.4 P3 result (2026-11-09)
 
@@ -854,6 +856,50 @@ revokes them. The p99 of about 450 µs that remains with VM 2 busy is
 mostly the guest's pause loop before KVM exits to yield. A timer that
 ended shared turns after 100 µs cut it only to about 400 µs and cost
 13% of throughput with VM 2 busy, so it was dropped.
+
+### 7.7 What ends a park (2027-01-01, #52)
+
+**Setup:** a DGX Spark (GB10, aarch64, Linux 7.0.0-1024-nvidia), two
+4-vCPU guests with `pv-pylon` and the guest agent, three managed X925
+CPUs, `--revoke-grace-us 200`, 40 s runs. On aarch64 the VMM can tell
+what woke a vCPU: it stays `KVM_MP_STATE_SUSPENDED` until an interrupt
+wakes it, which is an exit. A temporary build logged the state at each
+exit of a parked vCPU, over one run of each workload, both VMs together.
+Boot parks are left out.
+
+| Workload | Parks | Woken by an interrupt | Ended by a core | Ended by the bound |
+|---|---|---|---|---|
+| Both bursty | 7,743 | 7,689 | 51 | 3 |
+| Busy and bursty | 2,803 | 2,793 | 1 | 9 |
+| Busy and idle | 24 | 24 | 0 | 0 |
+
+- **An interrupt ends almost every park**, after 0.6 to 0.8 ms (median
+  per VM), not the bound of §3.6.
+- **The bound is still needed.** It woke 12 vCPUs that nothing else had.
+- **Its timer mostly fires for nothing.** An interrupt wake doesn't stop
+  it, so it fired 8,582 times, 8,570 of them at a vCPU already awake.
+  Such a firing costs one exit, 4 to 16 µs when the vCPU can run again at
+  once: about 0.1% of a CPU at 70 to 150 firings per second.
+- **Not measured on x86_64**, where the VMM can't see an interrupt wake.
+
+**Stopping the timer at the wake was tried and dropped.** The VMM read
+`KVM_GET_MP_STATE` at an exit of a parked vCPU and stopped the timer if
+the vCPU was runnable. Firings fell from 2,763 to 12 and 17 (busy and
+bursty) and from 6,050 to 3 and 4 (both bursty). In 18 pairs of busy and
+bursty runs, about 1,400 wakes of the busy VM each:
+
+| Wakes of the busy VM over 40 µs, per run | Without | With |
+|---|---|---|
+| First 12 pairs | 14.9 | 19.8 |
+| Next 6 pairs | 20.8 | 22.3 |
+| All 18 pairs | 16.9 | 20.7 (p = 0.03, permutation test) |
+| Deep idle held off (5 and 6 runs) | 11.0 | 10.7 |
+
+Median wake latency, handoff latency and forced preemptions didn't
+change. The state query alone made no difference (21.5, 6 runs). The
+extra slow wakes may be chance, or CPUs idling more deeply without the
+firings (the deep state takes 133 µs to leave); the runs don't settle
+it. The gain is too small to accept that risk.
 
 ## 8. Alternatives Considered
 
