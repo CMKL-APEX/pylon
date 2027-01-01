@@ -4,7 +4,7 @@
  *
  * The Pylon shared page and the pylon-kick device, as seen by the guest.
  *
- * This mirrors pylon/pylon-abi/src/lib.rs (ABI version 2). That crate is the
+ * This mirrors pylon/pylon-abi/src/lib.rs (ABI version 3). That crate is the
  * source of truth: both pin the same offsets with static assertions, so a
  * layout change has to touch both.
  */
@@ -26,6 +26,9 @@
 
 #define PYLON_KICK_VENDOR_ID		0x1AF4
 #define PYLON_KICK_DEVICE_ID		0x10F0
+
+/* Holds the shared page. VMMs up to v0.0.13 have it at a fixed address. */
+#define PYLON_KICK_PAGE_BAR		2
 
 /* BAR0 registers, all 32 bits wide. */
 #define PYLON_KICK_REG_MAGIC		0x00
