@@ -13,7 +13,7 @@ use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::panic::AssertUnwindSafe;
 #[cfg(feature = "guest_debug")]
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 #[cfg(feature = "guest_debug")]
 use std::sync::mpsc;
 use std::sync::mpsc::{Receiver, RecvError, RecvTimeoutError, SendError, Sender, channel};
@@ -71,7 +71,8 @@ use crate::migration::transport::{
     SendAdditionalConnections, SocketStream,
 };
 use crate::migration::worker::{
-    MigrationSeccompFilters, MigrationWorker, MigrationWorkerHandle, MigrationWorkerResult,
+    MigrationCancellation, MigrationSeccompFilters, MigrationWorker, MigrationWorkerHandle,
+    MigrationWorkerResult,
 };
 use crate::migration::{check_vm_state_origin, get_vm_snapshot, recv_vm_config, recv_vm_state};
 use crate::seccomp_filters::{Thread, get_seccomp_filter};
@@ -275,6 +276,11 @@ pub(crate) enum MigrationConflictError {
 
     #[error("There is no ongoing migration")]
     NoOngoingMigration,
+
+    #[error(
+        "It is too late to cancel the migration: the destination may already run the VM. If its VMM hangs, kill it to end the migration"
+    )]
+    TooLateToCancel,
 }
 
 #[derive(Debug, Error)]
@@ -2048,7 +2054,7 @@ impl Vmm {
         initial_vm_state: VmState,
         seccomp_filters: &MigrationSeccompFilters,
         vm_moved_to_destination: &mut bool,
-        cancel_migration: &Arc<AtomicBool>,
+        cancellation: &MigrationCancellation,
     ) -> result::Result<(), MigratableError> {
         // State machine that is updated with more context as we progress.
         let mut ctx = OngoingMigrationContext::new();
@@ -2150,7 +2156,7 @@ impl Vmm {
                     send_data_migration.tls_dir.as_deref(),
                     &vm.guest_memory(),
                     &seccomp_filters.tcp_worker,
-                    cancel_migration,
+                    cancellation.requested(),
                 )?;
 
                 Self::do_memory_migration(
@@ -2159,7 +2165,7 @@ impl Vmm {
                     send_data_migration,
                     &mut mem_send,
                     &mut ctx,
-                    cancel_migration,
+                    cancellation.requested(),
                 )
                 .inspect_err(|_| {
                     if let Err(e) = mem_send.cleanup_workers() {
@@ -2197,9 +2203,7 @@ impl Vmm {
         }
 
         // Final cancellation check before releasing disk locks
-        if cancel_migration.load(Ordering::Acquire) {
-            return Err(MigratableError::Cancelled);
-        }
+        cancellation.commit()?;
 
         // We release the locks early to enable locking them on the destination host.
         // The VM is already stopped.
@@ -3932,7 +3936,8 @@ impl RequestHandler for Vmm {
 
     /// Tries to cancel the currently active migration.
     ///
-    /// Determining the outcome requires external observation.
+    /// On success, the migration won't complete, but it may end as failed instead of
+    /// cancelled, which requires external observation.
     fn vm_cancel_migration(&mut self) -> result::Result<(), MigratableError> {
         let VmOwnership::Migration {
             migration_worker_handle,
@@ -3944,7 +3949,11 @@ impl RequestHandler for Vmm {
             ));
         };
 
-        migration_worker_handle.try_cancel_migration();
+        if !migration_worker_handle.try_cancel_migration() {
+            return Err(MigratableError::Conflict(
+                MigrationConflictError::TooLateToCancel.into(),
+            ));
+        }
 
         Ok(())
     }
