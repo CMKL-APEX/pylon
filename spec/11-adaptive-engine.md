@@ -89,7 +89,7 @@ wait, an `eventfd`, and a BPF ring buffer.
 | VM registered, removed, policy changed | Plane 1 | Rare | Fallback sweep (§3.7) |
 | `runnable_threads`, `head_wait_tsc`, `guest_heartbeat`, `stranded_work_bitmap`, `in_critical_section` | Guest agent / `pv-pylon` (untrusted) | Every 1 to 50 ms | Fallback sweep (§3.4) |
 | `next_timer_tsc` (guest), `park_timer_deadline_tsc` (VMM) | Guest / VMM | When re-armed | Their value is a deadline (§3.3); a change by doorbell or fallback |
-| Host RX doorbell | Nobody yet (tests only) | — | Fallback sweep |
+| Host RX doorbell (needed only with `park=vmm`, spec 08 §7.8) | Nobody yet (tests only) | — | Fallback sweep |
 | Revocation deadline, `FORCE_HANDOFF_US`, re-signal backoffs, `WOKEN_DEMAND_US`, `WOKEN_GRANT_HOLD_US`, `SHARE_ROTATION_US`, `FLOOR_PREEMPT_INTERVAL_US`, `SPARE_CORE_TENURE_US` | Engine | Known when set | Deadline (§3.3) |
 
 Metering (`meter_core_residency`, the woken time in

@@ -88,8 +88,9 @@ a large boost, and a VM waking from zero cores gets the maximum.
 
 **Scale to zero.** A VM with no cores at all. `pylond` wakes it when a
 guest timer comes due: one that was armed on a vCPU when the VMM parked
-it, or the guest's `next_timer_tsc`. A VM that parks inside KVM is
-woken instead when one of its vCPUs stays woken for 4 ms.
+it, or the guest's `next_timer_tsc`. In a VM that parks inside KVM, a
+timer or an arriving packet wakes a vCPU without a core, and `pylond`
+gives the VM a core if the vCPU stays woken for 4 ms.
 
 **Core-microseconds.** The metering unit: one managed CPU assigned to a
 VM for one microsecond.

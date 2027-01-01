@@ -56,7 +56,7 @@ the host on the hot path. The file that backs it also holds an
 | Offset | Field | Type | Meaning | Written by today |
 |---|---|---|---|---|
 | 0 | `runnable_threads` | `u32` | Runnable threads in the guest, running or queued. | `pylon-guest-agent` |
-| 4 | `rx_ring_cons_idx` | `u32` | Guest network receive ring's consumer index, compared with the host's doorbell to wake a zero-core VM. | Nothing |
+| 4 | `rx_ring_cons_idx` | `u32` | Guest network receive ring's consumer index, compared with the host's doorbell to wake a zero-core VM. Not needed with `park=kvm`, where the interrupt wakes the vCPU. | Nothing |
 | 8 | `stranded_work_bitmap` | `u64` | Bit *n* set: parked vCPU *n* has queued work. `pylond` wakes those first. | `pv-pylon`, when it parks a CPU with other runnable tasks |
 | 16 | `head_wait_tsc` | `u64` | Guest TSC since which runnable threads have waited for a vCPU; `0` if none. | `pylon-guest-agent` |
 | 24 | `next_timer_tsc` | `u64` | Guest TSC of the guest's next timer, to wake a zero-core VM. | Nothing (the VMM's `park_timer_deadline_tsc` covers armed timers) |
