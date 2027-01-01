@@ -74,7 +74,8 @@ for how much of this path works today.
 set while the guest holds a spinlock, handles an interrupt or has
 preemption disabled on it. `pylond` prefers donors that aren't in one,
 because preempting a lock holder stalls every other vCPU waiting for
-that lock. No guest component sets it yet.
+that lock. No guest component sets it, and none is planned
+([Status and roadmap](status.md)).
 
 **Policy.** Each VM has `min_cores`, `max_cores` and a
 `priority_weight`. They are set with `--pylon` at boot and can be

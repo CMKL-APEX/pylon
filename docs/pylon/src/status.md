@@ -94,8 +94,10 @@ But:
   KVM fires the timer itself. Arriving packets don't wake a VM with no
   core: nothing on the host feeds the receive doorbell yet ([#57](https://github.com/CMKL-APEX/pylon/issues/57)).
 - **Critical sections.** Nothing writes `in_critical_section`, so donor
-  selection can't avoid lock holders. It needs guest kernel hooks, not
-  just the module ([#56](https://github.com/CMKL-APEX/pylon/issues/56)).
+  selection can't avoid lock holders. This isn't planned: on aarch64,
+  parking far fewer vCPUs inside critical sections gave no measurable
+  gain ([#56](https://github.com/CMKL-APEX/pylon/issues/56),
+  [spec 06 §4.7](https://github.com/CMKL-APEX/pylon/blob/main/spec/06-guest-kick-path.md)).
 - **Counter scaling.** `pylond` converts the guest's counter values
   with the offset the VMM measures, assuming the guest counter runs at
   the host's rate. On x86_64, the VMM refuses to restore or receive a
@@ -128,7 +130,6 @@ The next release is `v0.0.14` ([milestone](https://github.com/CMKL-APEX/pylon/mi
 | Work | Issues |
 |---|---|
 | Measure what ends parks on x86_64; cut the wake-latency tail that remains. | [#52](https://github.com/CMKL-APEX/pylon/issues/52) |
-| Report critical sections from the guest. | [#56](https://github.com/CMKL-APEX/pylon/issues/56) |
 | Scale to zero on network traffic. | [#57](https://github.com/CMKL-APEX/pylon/issues/57) |
 | Move the shared page into a PCI BAR; get a PCI ID. | [#59](https://github.com/CMKL-APEX/pylon/issues/59), [#64](https://github.com/CMKL-APEX/pylon/issues/64) |
 | MSHV: check that a signal-interrupted run returns cleanly. | [#65](https://github.com/CMKL-APEX/pylon/issues/65) |

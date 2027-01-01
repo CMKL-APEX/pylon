@@ -402,12 +402,75 @@ mirrored in `pv_pylon_abi.h` (static assertions pin the same offsets as
     repository's BSD-3-Clause.
 - **Not done:**
   - Item 5, `in_critical_section`. The paravirt spinlock slow path and
-    IRQ entry/exit have no module hooks.
+    IRQ entry/exit have no module hooks. Not planned (§4.7).
   - Item 6, `vcpu_is_preempted`. `pv_ops` is read-only after init.
 
-  Both need guest kernel changes (Q3). Until then, `pylond` doesn't see
-  guest critical sections. It does no worse than before: it only ever sees
-  0.
+  `pylond` doesn't see guest critical sections; it only ever sees 0. For
+  item 5 that is now the decision, not a gap to fill (§4.7, #56). Item 6
+  needs a guest kernel change and is #188.
+
+### 4.7 Critical Sections: Measured and Not Pursued (2027-01-01, #56)
+
+Item 5 was meant to let `pylond` avoid donors that hold a lock. #56 asked
+where to hook the guest for it. The measurements below say not to.
+
+**Setup.** aarch64 (DGX Spark), two 4-vCPU Linux 7.0 guests with
+`pv-pylon`, parking inside KVM, 3 managed CPUs, 8 µs grace. VM 1 kept four
+threads busy; VM 2 ran 10 ms bursts. One load only computes. The other is
+kernel-heavy: `mmap` and page faults in one address space, writes to one
+file, a pipe and `sched_yield`. A test VMM recorded the guest's PC and
+`preempt_count` at every forced park.
+
+**In the compute load, the kick causes these parks.** In that load, which takes
+almost no kernel locks itself, VM 1 had 657 forced parks: 422 in the
+kernel with preemption off, 199 in a hard interrupt and 7 in user space.
+The symbols are those of the kick handler waking the park thread and of
+the scheduler switching to it. The kick puts the vCPU there, and the 8 µs
+deadline passes before the park thread runs.
+
+**A module can't warn `pylond` in time.** It learns what a vCPU is doing
+only when the kick arrives, and `pylond` has picked the donor by then. An
+earlier report would need hooks in the guest kernel's lock and interrupt
+paths. It would also describe the vCPU at least 8 µs before a forced park,
+which is longer than most critical sections are expected to last (not
+measured).
+
+**What a module can do instead** was tried on aarch64, one 40 s run
+per cell:
+
+| Variant | Compute load, VM 1's forced parks | Kernel-heavy load, VM 1's parks with preemption off |
+|---|---|---|
+| Park thread (as shipped) | 657 | 240 |
+| *Direct park:* the kick handler writes the doorbell itself if it interrupted no critical section (or the idle task) | 37 | 133 |
+| *Direct park and delay:* otherwise it sets `in_critical_section`, and the VMM puts off the forced park by up to 30 µs | — | 13 |
+
+Parks that caught a vCPU waiting for a lock didn't fall (116, 105 and 150
+in the kernel-heavy load).
+
+Forced parks are those the VMM recorded. Most direct parks still miss the
+8 µs deadline, so `pylond` counts only slightly fewer forced preemptions
+(798 to 715 per 25 s run).
+
+**Neither made the guests measurably faster.** VM 1's work in the
+kernel-heavy load, in thousands of loop rounds per run:
+
+| Runs | Park thread | Direct park | Direct park and delay |
+|---|---|---|---|
+| First 6 rounds | 1,122 | 1,258 (p = 0.03) | 1,222 (p = 0.38) |
+| 8 new pairs | 1,171 | 1,174 (p = 0.95) | — |
+
+The first gain didn't repeat. Work in the compute load and the counts of
+guest loop rounds over 1 ms didn't change clearly either. No run had a soft
+lockup or an RCU stall.
+
+**Decision.** `in_critical_section` stays without a producer, and no guest
+kernel patch is planned for it. `pylond` keeps its preference for donors
+that report 0, which costs nothing. Reopen this if a lock-bound workload
+shows a loss from forced parks; the direct park is the first thing to try.
+
+**Limits.** Not measured on x86_64. The direct park as tried can't work
+there: the VMM refuses to park a vCPU whose interrupts are off (spec 08
+§3.4), and they are off in the kick handler.
 
 ---
 
@@ -536,8 +599,9 @@ forced park, which is honest about the current state, and the metrics show it.
   initially parked (`vcpu_id >= initial_active_vcpus`).
 - **Q3:** The minimum guest kernel version, and the exact hook points for
   `in_critical_section`. `pv-pylon` builds against Linux 6.3 and later
-  (`vm_flags_set`). The hook points are still open, and they need guest
-  kernel changes, not just the module (§4.6, items 5 and 6).
+  (`vm_flags_set`). *Answered (#56, 2027-01-01):* Linux 6.3 is the minimum,
+  and `in_critical_section` gets no hooks (§4.7). `vcpu_is_preempted`
+  (§4.6, item 6) still needs a guest kernel change (#188).
 - **Q4:** Whether the MSHV backend turns signal-interrupted runs into
   `VmExit::Ignore`.
 - **Q5:** The VMM reconnect protocol after a `pylond` restart. **Answered
