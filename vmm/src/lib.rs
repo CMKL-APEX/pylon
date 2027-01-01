@@ -2521,7 +2521,7 @@ impl Vmm {
         let mut try_resume_vm_after_failed_migration = |mut vm: Vm| {
             // The VM stays here: register it with `pylond` again (`spec/13-live-migration.md`
             // §3.3).
-            pylon::rejoin_pylond();
+            pylon::rejoin_pylond(true);
             if let Err(e) = vm.notify_failed_migration() {
                 warn!(
                     "Failed to notify VM's components the migration was aborted: {}",
@@ -2559,7 +2559,7 @@ impl Vmm {
         match migration_res {
             Ok(()) if config.preserve_source => {
                 // Give the source VM back to the VMM.
-                pylon::rejoin_pylond();
+                pylon::rejoin_pylond(false);
                 self.vm = VmOwnership::Owned(vm);
             }
             Ok(()) => {

@@ -121,7 +121,10 @@ paused VM only sees on resume). `pylond` then frees its cores and its
 - **The migration fails or is cancelled before the VM moved:** the
   source joins its `pylond` again before it resumes, as after a `pylond`
   restart, and its vCPUs beyond `initial_active_vcpus` are parked again
-  once the guest agent reports.
+  once the guest agent reports. On one host, a destination whose VMM
+  hangs may still hold the `vm_id`. `pylond` then refuses the source,
+  which runs unmanaged and tries again every 5 seconds until the
+  destination's session closes (#199).
 - **A postcopy migration fails after the VM moved:** the source's VM is
   shut down, as today.
 

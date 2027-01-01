@@ -107,7 +107,8 @@ When the socket is there, the VMM prepares the host page as at boot
 and registers again (§3.4). If `pylond` refuses or doesn't answer, the
 VMM logs it and waits for the next sign: a refused registration isn't
 retried until the socket appears again, so a VMM doesn't poll a
-`pylond` that keeps refusing it.
+`pylond` that keeps refusing it. The one exception is the source of a
+failed live migration whose `vm_id` is still taken (spec 13 §3.3).
 
 ### 3.4 What the new `pylond` sees
 
