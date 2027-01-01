@@ -127,20 +127,22 @@ and runs without it otherwise ([#9](https://github.com/CMKL-APEX/pylon/pull/9)).
 Parking inside KVM (spec 08) is the exception: it needs `scx_pylon` to
 keep woken vCPUs on their VM's CPUs.
 
-## A fixed guest-physical address
+## The shared page in a PCI BAR
 
-**Decision.** The page is a RAM slot at `0xFEDF_0000`, not a device.
-
-**Why.** It needs no device model, and a guest can find it with no
-discovery protocol. The reason isn't recorded beyond simplicity.
-
-**Cost.** The address is fixed. Pylon declares it in both `arch`
-layouts (`PYLON_SHARED_START`, in the 32-bit reserved hole), but a
-future upstream device could still want it. The page has its own
-memory slot but isn't guest RAM, so it stays out of the guest's E820
-table (it used to be listed as RAM). The `pylon-kick` device reports
-the address in BAR0, and spec 06 §9 plans to move the page into a BAR
+**Decision.** The page is the first 8 KiB of BAR2 of the `pylon-kick`
+device: 64-bit, prefetchable, 64 KiB
 ([#59](https://github.com/CMKL-APEX/pylon/issues/59)).
+
+**Why.** The firmware or the guest places it with the other BARs, so it
+can't collide with a device that upstream adds later, and the guest
+finds it by PCI ID. 64 KiB lets a guest with 64 KiB pages map it
+without reaching anything else. Up to v0.0.13 the page was a memory slot
+at the fixed address `0xFEDF_0000`, which needed no device.
+
+**Cost.** VMs that v0.0.13 started have the old address mapped, so the
+VMM keeps both ways of mapping the page for one release. Moving to a BAR
+doesn't make the agent's own mapping cached: only `pv-pylon` can map the
+page write-back.
 
 ## Isolate from upstream
 

@@ -157,7 +157,7 @@ use crate::locked_unix_listener::LockedUnixListener;
 use crate::memory_manager::{Error as MemoryManagerError, MEMORY_MANAGER_ACPI_SIZE, MemoryManager};
 use crate::pci_segment::{PciSegment, PciSegmentState};
 use crate::pylon::PylonVmmState;
-use crate::pylon_kick::{Error as PylonKickError, PylonKickDevice};
+use crate::pylon_kick::{Error as PylonKickError, PylonKickDevice, SharedPage};
 use crate::serial_manager::{Error as SerialManagerError, SerialManager};
 #[cfg(feature = "ivshmem")]
 use crate::vm_config::IvshmemConfig;
@@ -5175,10 +5175,17 @@ impl DeviceManager {
 
         let (pci_segment_id, pci_device_bdf, resources) = self.pci_resources(&id, 0, None)?;
 
+        let page = SharedPage::new(
+            pylon,
+            &self.address_manager.vm,
+            self.memory_manager.lock().unwrap().memory_slot_allocator(),
+        )
+        .map_err(DeviceManagerError::PylonKickCreate)?;
         let device = PylonKickDevice::create(
             id.clone(),
             pci_device_bdf,
             pylon,
+            page,
             self.msi_interrupt_manager.as_ref(),
             snapshot_from_id(snapshot, id.as_str()),
         )

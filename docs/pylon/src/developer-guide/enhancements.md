@@ -50,7 +50,7 @@ installs the VMM's kick `eventfd`s, the ones `pylond` already has, as
 its MSI-X notifiers, so a write from `pylond` goes through the irqfd
 path and arrives as an interrupt. BAR0 exposes the magic, ABI version,
 vCPU count and the shared page's address, plus a park doorbell; BAR1
-holds the MSI-X table.
+holds the MSI-X table, and BAR2 the shared page.
 
 **Implemented (S4)** in `vmm/src/pylon_kick.rs`, as `1af4:10f0` (Q1).
 While the guest hasn't enabled a vector, or has masked it, a kick waits
@@ -264,7 +264,6 @@ These are from spec 06 §10:
 
 | Item | Notes |
 |---|---|
-| Move the shared page into the `pylon-kick` BAR | Removes the fixed address (spec 06 §9, [#59](https://github.com/CMKL-APEX/pylon/issues/59)). |
 | Lifecycle | Snapshot and restore ([spec 12](https://github.com/CMKL-APEX/pylon/blob/main/spec/12-snapshot-restore.md)) and live migration ([spec 13](https://github.com/CMKL-APEX/pylon/blob/main/spec/13-live-migration.md)) work on one host, and live migration between two aarch64 hosts; the rest is untested between hosts. |
 | aarch64 | Done for the host side (spec 07, A-T0 to A-T7): a counter abstraction, `WFET`, the guest timer, the shared page's address in the aarch64 layout, an arm64 `scx_pylon` and CI. Real guests run end to end (A-T8, [#62](https://github.com/CMKL-APEX/pylon/issues/62)), and the kick device works on the GICv3 ITS with `pv-pylon` in an aarch64 guest (A-T9, [#63](https://github.com/CMKL-APEX/pylon/issues/63)). |
 | `scx_pylon` lookup | A thread-ID-to-CPU map, so `select_cpu` doesn't scan all 256 entries. |

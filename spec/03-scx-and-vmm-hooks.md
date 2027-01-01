@@ -67,7 +67,7 @@ All VMM-side logic must be encapsulated inside `vmm/src/pylon.rs` with minimal h
 Add an optional `--pylon` configuration parameter to `VmParams` and `VmConfig`:
 
 ```text
---pylon [socket=/run/pylon/pylond.sock,gpa=0xfedf0000]
+--pylon [socket=/run/pylon/pylond.sock]
 ```
 
 The VMM keeps the shared page and the host page in a `memfd` it creates (`MFD_ALLOW_SEALING`),
@@ -79,6 +79,8 @@ refused.
 During guest memory initialization (`MemoryManager::new`):
 1. If `pylon` config is present, invoke `crate::pylon::PylonVmmState::new(&config)`.
 2. Create or open `/dev/shm/<vm-id>-pylon` (8,192 bytes), initialize `PylonHeader` (`PYLON_MAGIC`, `num_vcpus`), and map the backing file into the Guest Physical Address space at `PYLON_DEFAULT_GPA` (`0xFEDF_0000`) using `GuestRegionMmap` with `MEM_SHARED`.
+
+   *Superseded (#59):* the page is in BAR2 of `pylon-kick`, mapped when the guest or the firmware places the BAR (spec 06 §4.2). The memory manager maps it only for a VM that v0.0.13 started, at the address in its configuration.
 
 ### vCPU Thread & Fast-Park Hook (`vmm/src/cpu.rs`)
 1. **Thread Initialization (`Vcpu::start_threaded`):**

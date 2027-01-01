@@ -24,16 +24,14 @@ beyond the table above:
 - **KVM only.** `--pylon` is rejected at start-up on MSHV on aarch64,
   which can read neither the guest's counter nor its timer.
 - **`FEAT_S2FWB`, which every Armv8.4 or later core implements.**
-  The guest agent maps the shared page through `/dev/mem`, which on arm64
-  is device memory; stage 2 must force write-back for it to be coherent
-  with `pylond`. This is a host requirement, not a runtime check: the
+  Without `pv-pylon` in the guest, the guest agent's mapping of the
+  shared page isn't write-back on arm64; stage 2 must force write-back
+  for it to be coherent with `pylond`. This is a host requirement, not a runtime check: the
   kernel hides the ID register field, so Pylon can't test for it.
 - **`FEAT_WFxT` (Armv8.7) is optional.** Without it `pylond` spins with a
   hint between sweeps instead of waiting, so the engine CPU stays fully
   busy at lower power savings; check `timed_wait=true` in its start-up
   log line.
-- **The shared page is at guest address `0xFEDF_0000`**, 64 KiB aligned,
-  in the 32-bit reserved hole, outside the FDT's memory node.
 - **Heterogeneous CPUs.** On a host with big and little cores, the
   engine's core type made no measurable difference on the reference
   host (Cortex-X925 and Cortex-A725): guest throughput and wake latency

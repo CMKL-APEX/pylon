@@ -29,9 +29,12 @@ cores it already has. Check `runnable_threads` in the stats:
   `max_cores` is above its current cores, and that a managed CPU is free
   or a donor VM is above its `min_cores`. On a host where every
   managed CPU is taken, a VM waits for a donor with lower urgency.
-- **The guest agent fails with an `/dev/mem` error:** the guest kernel
-  doesn't allow mapping the page's address through `/dev/mem`, or the
-  agent isn't running as root.
+- **The guest agent can't open or map the page:** it isn't running as
+  root, or the guest kernel is locked down and refuses mappings of PCI
+  BARs from userspace. Load `pv-pylon`, and the agent uses `/dev/pylon`.
+- **The guest agent exits with an invalid magic:** it is from v0.0.13 or
+  earlier, and the VM has its page in a PCI BAR. Install the current
+  agent, or load `pv-pylon`.
 
 ## The guest hangs or stalls while some vCPUs are parked
 

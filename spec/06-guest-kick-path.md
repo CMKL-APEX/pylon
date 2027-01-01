@@ -50,6 +50,7 @@ synchronous park doorbell, and a host-enforced deadline fallback.
 **Non-Goals (this spec)**
 - Moving the shared page from the fixed GPA `0xFEDF_0000` into a PCI BAR. This
   is a natural follow-up (see §9), but it is not needed to close P1–P6.
+  Done later (#59, §4.2).
 - Snapshot/restore and live migration with `--pylon` (rejected explicitly in
   §7).
 - aarch64 support for `pylond` (it uses `_rdtsc`/`_tpause` today).
@@ -164,9 +165,22 @@ A small PCI device, created when `--pylon` is set:
   | `0x40` | `PARK_DOORBELL` | WO | Any write causes a synchronous exit (§4.3). The written value is the vCPU index and is used only for tracing. |
 
   The GPA registers let the guest driver find the shared page without hardcoding
-  `0xFEDF_0000`. This makes the later BAR move (§9) a device-side change only.
+  an address, so a `pv-pylon` from before the page moved to BAR2 still finds it.
+  They read 0 while the guest has BAR2 unmapped.
 - **BAR1 (MMIO, 4 KiB):** the MSI-X table in the first half and the pending bit
   array in the second, so the registers in BAR0 don't share a page with them.
+- **BAR2 (64-bit, prefetchable, 64 KiB):** the shared page in the first 8 KiB,
+  *implemented (#59)*. The VMM maps the `memfd` there as a memory slot, so a
+  guest access doesn't exit. 64 KiB lets a guest with 64 KiB pages map it
+  alone. The other 56 KiB are private zeroed memory, never the host page that
+  follows the shared page in the `memfd`. The BAR lies in the 64-bit PCI
+  window, so the page is neither guest RAM nor at a fixed address, and the
+  slot moves with the BAR.
+- **VMs from v0.0.13 or earlier** have the page at a fixed address
+  (`0xFEDF_0000` unless `gpa=` changed it). A VMM that restores or receives
+  one keeps the page there, and the device then has no BAR2: the running guest
+  has the address mapped. The next reboot moves the page to BAR2. Spec 12 §3.1
+  has the configuration side. This support is for one release.
 - **Snapshots:** the device refuses to snapshot, so a VM with `--pylon` can't
   be snapshotted or migrated (§7).
 
@@ -515,7 +529,8 @@ the VMM installs its logger afterwards. The VMM now also reads
   `tsc`-denominated ABI fields, which need a counter abstraction (`CNTVCT_EL0`).
   The fixed shared-page GPA also has to be checked against
   `arch/src/aarch64/layout.rs` (`0xFEDF_0000` falls inside
-  `MEM_32BIT_RESERVED` there). Out of scope here.
+  `MEM_32BIT_RESERVED` there). Out of scope here. *Since #59* the page is in a
+  BAR on every architecture.
 
 ---
 
@@ -561,13 +576,10 @@ forced park, which is honest about the current state, and the metrics show it.
 
 ## 9. Follow-ups (Not in This Spec)
 
-- Move the shared page into a `pylon-kick` BAR and drop the fixed GPA
-  `0xFEDF_0000`. That address lies between the IOAPIC (`0xFEC0_0000`) and the
-  LAPIC (`0xFEE0_0000`). `arch/src/x86_64/layout.rs` and
-  `arch/src/aarch64/layout.rs` now declare it as `PYLON_SHARED_START`, with
-  overlap asserts, but it is still a fixed address in the guest's layout.
-  Since K4 the page is no longer guest RAM: it is absent from the E820 map,
-  like the IOAPIC and LAPIC. Tracked as #59.
+- ~~Move the shared page into a `pylon-kick` BAR and drop the fixed GPA
+  `0xFEDF_0000`.~~ **Done (#59)**, as BAR2 (§4.2). `PYLON_SHARED_START` stays
+  in both `arch` layouts while VMs from v0.0.13 are accepted, and goes with
+  that support.
 - aarch64 `pylond` (counter abstraction). Now specified in
   `spec/07-aarch64-support.md`.
 

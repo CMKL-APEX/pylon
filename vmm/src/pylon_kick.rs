@@ -14,7 +14,9 @@
 //! which replace the old ones in `pylond`.
 //!
 //! BAR0 holds the read-only identification registers and the park doorbell. BAR1 holds the
-//! MSI-X table and pending bit array.
+//! MSI-X table and pending bit array. BAR2 is memory: the guest's shared page, mapped where the
+//! guest places the BAR. A VM that came running from a VMM up to v0.0.13 has no BAR2, as its
+//! guest uses the page at a fixed address; it gets one when it reboots.
 //!
 //! A snapshot saves the device's PCI and MSI-X state and the guest's shared page; a restore
 //! writes back what the guest wrote there (`spec/12-snapshot-restore.md` §3.3, §3.4).
@@ -26,22 +28,24 @@ use std::{io, result};
 use log::{debug, error};
 use pci::{
     MSIX_CONFIG_ID, MSIX_TABLE_ENTRY_SIZE, MsixCap, MsixConfig, PCI_CONFIGURATION_ID,
-    PciBarConfiguration, PciBarPrefetchable, PciBarRegionType, PciBdf, PciClassCode,
+    PciBarConfiguration, PciBarPrefetchable, PciBarRegion, PciBarRegionType, PciBdf, PciClassCode,
     PciConfiguration, PciDevice, PciDeviceError, PciSubclass, UNASSIGNED_BAR_ADDRESS,
 };
 use pylon_abi::{
-    MAX_VCPUS, PYLON_ABI_VERSION, PYLON_KICK_BAR0_SIZE, PYLON_KICK_DEVICE_ID,
-    PYLON_KICK_REG_ABI_VERSION, PYLON_KICK_REG_MAGIC, PYLON_KICK_REG_NUM_VCPUS,
-    PYLON_KICK_REG_PARK_DOORBELL, PYLON_KICK_REG_SHM_GPA_HI, PYLON_KICK_REG_SHM_GPA_LO,
-    PYLON_KICK_VENDOR_ID, PYLON_MAGIC,
+    MAX_VCPUS, PYLON_ABI_VERSION, PYLON_KICK_BAR0_SIZE, PYLON_KICK_DEVICE_ID, PYLON_KICK_PAGE_BAR,
+    PYLON_KICK_PAGE_BAR_SIZE, PYLON_KICK_REG_ABI_VERSION, PYLON_KICK_REG_MAGIC,
+    PYLON_KICK_REG_NUM_VCPUS, PYLON_KICK_REG_PARK_DOORBELL, PYLON_KICK_REG_SHM_GPA_HI,
+    PYLON_KICK_REG_SHM_GPA_LO, PYLON_KICK_VENDOR_ID, PYLON_MAGIC,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use vm_allocator::MemorySlotAllocator;
 use vm_device::Resource;
 use vm_device::interrupt::{
     InterruptIndex, InterruptManager, InterruptSourceConfig, InterruptSourceGroup,
     MsiIrqGroupConfig, MsiIrqSourceConfig,
 };
+use vm_memory::GuestAddress;
 use vm_migration::{
     Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable, state_from_id,
 };
@@ -80,6 +84,41 @@ pub enum Error {
 
     #[error("Failed to restore the Pylon shared page")]
     RestorePage(#[source] pylon::Error),
+
+    #[error("Failed to create the Pylon shared page's BAR")]
+    PageBar(#[source] pylon::Error),
+}
+
+/// Where the guest finds the shared page.
+pub enum SharedPage {
+    /// In `PYLON_KICK_PAGE_BAR`, made of these regions.
+    Bar([PciBarRegion; 2]),
+    /// At this address, where the memory manager mapped it (`PylonConfig::gpa`).
+    Fixed(u64),
+}
+
+impl SharedPage {
+    pub fn new(
+        state: &PylonVmmState,
+        vm: &Arc<dyn hypervisor::Vm>,
+        memory_slots: &Arc<MemorySlotAllocator>,
+    ) -> result::Result<Self, Error> {
+        match state.fixed_gpa() {
+            Some(gpa) => Ok(Self::Fixed(gpa)),
+            None => state
+                .bar_regions(vm, memory_slots)
+                .map(Self::Bar)
+                .map_err(Error::PageBar),
+        }
+    }
+
+    /// The page's guest physical address, or 0 while it isn't mapped.
+    fn gpa(&self) -> u64 {
+        match self {
+            Self::Bar([page, _]) => page.guest_address().map_or(0, |gpa| gpa.0),
+            Self::Fixed(gpa) => *gpa,
+        }
+    }
 }
 
 /// What a snapshot of the device holds besides its PCI and MSI-X state.
@@ -105,7 +144,7 @@ pub struct PylonKickDevice {
     id: String,
     bdf: PciBdf,
     num_vcpus: u32,
-    shm_gpa: u64,
+    page: SharedPage,
     configuration: PciConfiguration,
     msix_config: Arc<Mutex<MsixConfig>>,
     interrupt_group: Arc<dyn InterruptSourceGroup>,
@@ -122,6 +161,7 @@ impl PylonKickDevice {
         id: String,
         bdf: PciBdf,
         state: &Arc<PylonVmmState>,
+        page: SharedPage,
         interrupt_manager: &dyn InterruptManager<GroupConfig = MsiIrqGroupConfig>,
         snapshot: Option<&Snapshot>,
     ) -> result::Result<Self, Error> {
@@ -141,14 +181,7 @@ impl PylonKickDevice {
             })
             .collect::<result::Result<Vec<EventFd>, Error>>()?;
 
-        let device = Self::new(
-            id,
-            bdf,
-            Arc::clone(state),
-            state.config().gpa,
-            group,
-            snapshot,
-        )?;
+        let device = Self::new(id, bdf, Arc::clone(state), page, group, snapshot)?;
         state.replace_kick_irqfds(irqfds);
         Ok(device)
     }
@@ -157,7 +190,7 @@ impl PylonKickDevice {
         id: String,
         bdf: PciBdf,
         pylon: Arc<PylonVmmState>,
-        shm_gpa: u64,
+        page: SharedPage,
         interrupt_group: Arc<dyn InterruptSourceGroup>,
         snapshot: Option<&Snapshot>,
     ) -> result::Result<Self, Error> {
@@ -198,7 +231,7 @@ impl PylonKickDevice {
             id,
             bdf,
             num_vcpus,
-            shm_gpa,
+            page,
             configuration,
             msix_config,
             interrupt_group,
@@ -211,8 +244,8 @@ impl PylonKickDevice {
             PYLON_KICK_REG_MAGIC => PYLON_MAGIC as u32,
             PYLON_KICK_REG_ABI_VERSION => PYLON_ABI_VERSION,
             PYLON_KICK_REG_NUM_VCPUS => self.num_vcpus,
-            PYLON_KICK_REG_SHM_GPA_LO => self.shm_gpa as u32,
-            PYLON_KICK_REG_SHM_GPA_HI => (self.shm_gpa >> 32) as u32,
+            PYLON_KICK_REG_SHM_GPA_LO => self.page.gpa() as u32,
+            PYLON_KICK_REG_SHM_GPA_HI => (self.page.gpa() >> 32) as u32,
             _ => 0,
         }
     }
@@ -299,6 +332,14 @@ impl PciDevice for PylonKickDevice {
         // already has the BARs and the MSI-X capability. A new one leaves its BARs for the
         // guest to place.
         let restoring = resources.is_some();
+        // A configuration with a fixed address, for a guest that uses the BAR.
+        if let SharedPage::Fixed(_) = self.page
+            && let Some(resource) = resources.iter().flatten().find(
+                |r| matches!(r, Resource::PciBar { index, .. } if *index == PYLON_KICK_PAGE_BAR),
+            )
+        {
+            return Err(PciDeviceError::InvalidResource(resource.clone()));
+        }
         let base = |idx: usize| -> result::Result<u64, PciDeviceError> {
             let Some(resources) = &resources else {
                 return Ok(UNASSIGNED_BAR_ADDRESS);
@@ -311,18 +352,37 @@ impl PciDevice for PylonKickDevice {
                 })
                 .ok_or(PciDeviceError::MissingResource(idx))
         };
+        let mut layout = vec![
+            (
+                REGISTERS_BAR,
+                PYLON_KICK_BAR0_SIZE,
+                PciBarRegionType::Memory32BitRegion,
+                PciBarPrefetchable::NotPrefetchable,
+            ),
+            (
+                MSIX_BAR,
+                MSIX_BAR_SIZE,
+                PciBarRegionType::Memory32BitRegion,
+                PciBarPrefetchable::NotPrefetchable,
+            ),
+        ];
+        if let SharedPage::Bar(_) = self.page {
+            layout.push((
+                PYLON_KICK_PAGE_BAR,
+                PYLON_KICK_PAGE_BAR_SIZE,
+                PciBarRegionType::Memory64BitRegion,
+                PciBarPrefetchable::Prefetchable,
+            ));
+        }
         let mut bars = Vec::new();
-        for (idx, size) in [
-            (REGISTERS_BAR, PYLON_KICK_BAR0_SIZE),
-            (MSIX_BAR, MSIX_BAR_SIZE),
-        ] {
+        for (idx, size, region_type, prefetchable) in layout {
             let addr = base(idx)?;
             let bar = PciBarConfiguration::default()
                 .set_index(idx)
                 .set_address(addr)
                 .set_size(size)
-                .set_region_type(PciBarRegionType::Memory32BitRegion)
-                .set_prefetchable(PciBarPrefetchable::NotPrefetchable);
+                .set_region_type(region_type)
+                .set_prefetchable(prefetchable);
             if !restoring {
                 self.configuration
                     .add_pci_bar(&bar)
@@ -378,6 +438,22 @@ impl PciDevice for PylonKickDevice {
             _ => {}
         }
         None
+    }
+
+    fn move_bar(&mut self, bar_idx: usize, new_base: u64) -> io::Result<()> {
+        if bar_idx == PYLON_KICK_PAGE_BAR
+            && let SharedPage::Bar(regions) = &mut self.page
+        {
+            for region in regions {
+                if new_base == UNASSIGNED_BAR_ADDRESS {
+                    region.unassign()
+                } else {
+                    region.assign(GuestAddress(new_base))
+                }
+                .map_err(io::Error::other)?;
+            }
+        }
+        Ok(())
     }
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
@@ -507,7 +583,7 @@ mod tests {
             "kick".to_string(),
             PciBdf::new(0, 0, 5, 0),
             pylon,
-            SHM_GPA,
+            SharedPage::Fixed(SHM_GPA),
             Arc::clone(&group) as _,
             snapshot,
         )
@@ -657,6 +733,7 @@ mod tests {
                 "kick".to_string(),
                 PciBdf::new(0, 0, 5, 0),
                 &state,
+                SharedPage::Fixed(SHM_GPA),
                 &TestInterruptManager(Arc::clone(group)),
                 None,
             )
@@ -736,6 +813,7 @@ mod tests {
             "kick".to_string(),
             PciBdf::new(0, 0, 5, 0),
             &state,
+            SharedPage::Fixed(SHM_GPA),
             &manager,
             None,
         )
@@ -859,6 +937,92 @@ mod tests {
         assert_eq!(page.vcpus[1].yield_count.load(Ordering::Acquire), 0);
     }
 
+    /// The shared page is mapped where the guest places BAR2, and BAR0 says where that is. A
+    /// device restored with it keeps the address, and one configured for a page at a fixed
+    /// address refuses the BAR.
+    #[cfg(feature = "kvm")]
+    #[test]
+    fn the_shared_page_follows_bar2() {
+        use std::sync::atomic::AtomicU32;
+
+        use hypervisor::HypervisorVmConfig;
+
+        let Ok(hv) = hypervisor::new() else {
+            eprintln!("Skipping real KVM test because /dev/kvm is not accessible");
+            return;
+        };
+        let vm = hv
+            .create_vm(HypervisorVmConfig::default())
+            .expect("failed to create KVM VM");
+        let slots = Arc::new(MemorySlotAllocator::new(
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(Mutex::new(Vec::new())),
+        ));
+        let state = pylon_state(1);
+        let device = |page| {
+            PylonKickDevice::new(
+                "kick".to_string(),
+                PciBdf::new(0, 0, 5, 0),
+                Arc::clone(&state),
+                page,
+                Arc::new(TestInterruptSourceGroup::new()),
+                None,
+            )
+            .unwrap()
+        };
+        let gpa = |device: &mut PylonKickDevice| {
+            let mut gpa = [0u8; 8];
+            device.read_bar(REGISTERS_BAR, PYLON_KICK_REG_SHM_GPA_LO, &mut gpa);
+            u64::from_le_bytes(gpa)
+        };
+
+        let mut kick = device(SharedPage::new(&state, &vm, &slots).unwrap());
+        let bars = kick.configure_bars(None).unwrap();
+        assert_eq!(bars[2].idx(), PYLON_KICK_PAGE_BAR);
+        assert_eq!(bars[2].size(), PYLON_KICK_PAGE_BAR_SIZE);
+        assert_eq!(gpa(&mut kick), 0);
+
+        for base in [0x40_0000_0000, 0x40_0001_0000] {
+            kick.move_bar(PYLON_KICK_PAGE_BAR, base).unwrap();
+            assert_eq!(gpa(&mut kick), base);
+            let SharedPage::Bar([page, rest]) = &kick.page else {
+                unreachable!()
+            };
+            assert_eq!(page.guest_address(), Some(GuestAddress(base)));
+            assert_eq!(rest.guest_address(), Some(GuestAddress(base + page.len())));
+            assert_eq!(page.len() + rest.len(), PYLON_KICK_PAGE_BAR_SIZE);
+            // SAFETY: the region maps the whole shared page, which starts with its magic.
+            let magic = unsafe { page.as_ptr().cast::<[u8; 8]>().read_volatile() };
+            assert_eq!(u64::from_ne_bytes(magic), PYLON_MAGIC);
+        }
+        kick.move_bar(PYLON_KICK_PAGE_BAR, UNASSIGNED_BAR_ADDRESS)
+            .unwrap();
+        assert_eq!(gpa(&mut kick), 0);
+
+        let saved: Vec<Resource> = bars
+            .iter()
+            .map(|bar| Resource::PciBar {
+                index: bar.idx(),
+                base: 0x40_0000_0000 + 0x1_0000 * bar.idx() as u64,
+                size: bar.size(),
+                type_: bar.region_type().into(),
+                prefetchable: bar.prefetchable().into(),
+            })
+            .collect();
+        let mut restored = device(SharedPage::new(&state, &vm, &slots).unwrap());
+        let bars = restored.configure_bars(Some(saved.clone())).unwrap();
+        assert_eq!(bars[2].addr(), 0x40_0002_0000);
+        // v0.0.13 saved no BAR2.
+        assert!(matches!(
+            restored.configure_bars(Some(saved[..2].to_vec())),
+            Err(PciDeviceError::MissingResource(PYLON_KICK_PAGE_BAR))
+        ));
+        assert!(matches!(
+            device(SharedPage::Fixed(SHM_GPA)).configure_bars(Some(saved)),
+            Err(PciDeviceError::InvalidResource(_))
+        ));
+    }
+
     /// A saved page of the wrong size isn't written back.
     #[test]
     fn a_saved_page_of_the_wrong_size_is_refused() {
@@ -871,7 +1035,7 @@ mod tests {
                 "kick".to_string(),
                 PciBdf::new(0, 0, 5, 0),
                 pylon_state(1),
-                SHM_GPA,
+                SharedPage::Fixed(SHM_GPA),
                 Arc::new(TestInterruptSourceGroup::new()),
                 Some(&snapshot),
             ),

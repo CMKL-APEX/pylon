@@ -8,7 +8,7 @@ happens when the VM starts and stops. Every key is listed in
 ## The option
 
 ```text
---pylon [socket=<path>,gpa=<addr>,initial_active_vcpus=<n>,min_cores=<n>,max_cores=<n>,priority_weight=<n>,vm_id=<id>]
+--pylon [socket=<path>,initial_active_vcpus=<n>,min_cores=<n>,max_cores=<n>,priority_weight=<n>,vm_id=<id>]
 ```
 
 Every key is optional. A typical VM on a host running `pylond`:
@@ -57,17 +57,18 @@ The VMM keeps the VM's shared page in a sealed `memfd` with no path.
 Earlier versions took a file path as `shm=<path>`; remove it from old
 command lines, which the VMM now refuses.
 
-**`gpa`** is where the guest finds the page (default `0xFEDF_0000`). It
-must be 4 KiB-aligned. Change it only together with the guest side,
-which looks there by default.
+The guest finds the page through the `pylon-kick` PCI device. Earlier
+versions put it at a fixed address, set with `gpa=<addr>`; remove that
+key too, which the VMM also refuses.
 
 ## What happens at boot
 
 1. While parsing its options, the VMM creates and zeroes the shared
    page, writes the header (magic, ABI version, vCPU count, `vm_id`),
    and creates two `eventfd`s per vCPU.
-2. While setting up guest memory, the VMM maps the page into guest
-   memory at `gpa`.
+2. While creating devices, the VMM adds the `pylon-kick` PCI device. The
+   page appears in the guest when the firmware or the kernel places the
+   device's BAR2.
 3. If `socket` is given and exists, the VMM then registers the VM with
    `pylond`, passing the shared page and the `eventfd`s, and logs
    whether `pylond` accepted it. If the socket doesn't exist yet, the VM

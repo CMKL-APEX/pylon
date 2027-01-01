@@ -182,6 +182,10 @@ No change. The ABI version stays 3.
 
 - **Older destination VMM:** refuses to receive a Pylon VM, as today.
 - **Older source VMM:** refuses to send one, as today.
+- **The page's address (#59):** a VM from v0.0.13 is accepted and keeps its
+  fixed address until it reboots (spec 12 §3.1). A VM with the page in BAR2
+  can't go to v0.0.13: the destination refuses its configuration, and the
+  source keeps running the VM.
 - **Older `pylond` at either end:** works. A local migration waits up to
   a second for the old `pylond` to free the `vm_id` (§3.4).
 

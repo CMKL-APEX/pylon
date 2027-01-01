@@ -24,7 +24,7 @@
  * online, and is kept away from irqbalance.
  *
  * The module also gives userspace the shared page as /dev/pylon. The guest
- * agent can't map it through /dev/mem while this module has it mapped: x86
+ * agent can't map it through sysfs while this module has it mapped: x86
  * refuses the agent's uncached mapping of a page the kernel maps write-back.
  */
 
@@ -67,11 +67,13 @@ struct pv_pylon {
 	struct pci_dev *pdev;
 	void __iomem *regs;
 	struct pylon_shared_page *page;
+	/* The BARs requested, as a mask. */
+	int bars;
 	unsigned int nr_vectors;
 	enum cpuhp_state online_state;
 };
 
-/* Set before /dev/pylon exists and never changed: the VMM fixes the page. */
+/* Set before /dev/pylon exists and never changed: the page's BAR doesn't move. */
 static phys_addr_t pv_pylon_page_gpa;
 
 /* There is one pylon-kick device per VM, and the park threads are global. */
@@ -307,7 +309,10 @@ static int pv_pylon_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	ret = pci_enable_device_mem(pdev);
 	if (ret)
 		goto err_free;
-	ret = pci_request_region(pdev, 0, KBUILD_MODNAME);
+	pylon->bars = BIT(0);
+	if (pci_resource_len(pdev, PYLON_KICK_PAGE_BAR))
+		pylon->bars |= BIT(PYLON_KICK_PAGE_BAR);
+	ret = pci_request_selected_regions(pdev, pylon->bars, KBUILD_MODNAME);
 	if (ret)
 		goto err_disable;
 	pylon->regs = pci_iomap(pdev, 0, 0);
@@ -333,6 +338,11 @@ static int pv_pylon_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 
 	gpa = ioread32(pylon->regs + PYLON_KICK_REG_SHM_GPA_LO) |
 	      (u64)ioread32(pylon->regs + PYLON_KICK_REG_SHM_GPA_HI) << 32;
+	if (!gpa) {
+		dev_err(&pdev->dev, "the shared page isn't mapped\n");
+		ret = -ENODEV;
+		goto err_unmap_regs;
+	}
 	pylon->page = memremap(gpa, PYLON_SHARED_PAGE_SIZE, MEMREMAP_WB);
 	if (!pylon->page) {
 		dev_err(&pdev->dev, "can't map the shared page at %pa\n", &gpa);
@@ -398,7 +408,7 @@ err_unmap_page:
 err_unmap_regs:
 	pci_iounmap(pdev, pylon->regs);
 err_release:
-	pci_release_region(pdev, 0);
+	pci_release_selected_regions(pdev, pylon->bars);
 err_disable:
 	pci_disable_device(pdev);
 err_free:
@@ -419,7 +429,7 @@ static void pv_pylon_remove(struct pci_dev *pdev)
 	pci_clear_master(pdev);
 	memunmap(pylon->page);
 	pci_iounmap(pdev, pylon->regs);
-	pci_release_region(pdev, 0);
+	pci_release_selected_regions(pdev, pylon->bars);
 	pci_disable_device(pdev);
 	kfree(pylon);
 }

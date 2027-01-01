@@ -25,13 +25,12 @@ Runs inside a Linux guest and reports demand into the shared page
 `cargo build --release -p pylon-guest-agent`.
 
 ```text
-pylon-guest-agent [--gpa <addr>] [--shm <path>] [--interval-us <n>] [--cpu <n>] [--status] [--once]
+pylon-guest-agent [--shm <path>] [--interval-us <n>] [--cpu <n>] [--status] [--once]
 ```
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--gpa <addr>` | `0xFEDF0000` | Guest-physical address of the page, mapped through `/dev/mem`. Not used when `/dev/pylon` exists (the `pv-pylon` module is loaded): the agent maps that instead. |
-| `--shm <path>` | none | Map this file instead of `/dev/mem`. For testing on the host. |
+| `--shm <path>` | none | Map this file. For testing on the host. Without it, the agent uses `/dev/pylon` (the `pv-pylon` module is loaded), then the `pylon-kick` device's BAR2, then `/dev/mem` at `0xFEDF0000` for a VM that v0.0.13 started. |
 | `--interval-us <n>` | `50000` | Time between updates, in microseconds. |
 | `--cpu <n>` | `0` | Guest CPU the agent pins itself to. It must be a vCPU that never parks, one of the VM's `initial_active_vcpus`. If pinning fails, the agent logs a warning and keeps running. |
 | `--status` | | Print the header and every vCPU slot, and exit. |

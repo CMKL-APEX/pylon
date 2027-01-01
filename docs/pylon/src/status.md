@@ -11,7 +11,7 @@ The detailed tracker is
 
 | Area | Status |
 |---|---|
-| Shared page | Created per VM, mapped into the guest at a fixed address, and shared with `pylond`. Layout checked at compile time. |
+| Shared page | Created per VM, mapped into the guest as a BAR of the `pylon-kick` device, and shared with `pylond`. Layout checked at compile time. |
 | `--pylon` option | Parsed and validated. VMs boot with only `initial_active_vcpus` running; the guest agent's first heartbeat parks the rest. |
 | Registration | The VMM registers with `pylond`, passing the shared page and per-vCPU `eventfd`s, logs whether `pylond` accepted the VM, and keeps the connection open. A VM is removed when its VMM exits. When `pylond` exits, the VM runs unmanaged, and it registers again when `pylond` is back; a VM started before `pylond` registers once it appears. |
 | Waking parked vCPUs | `pylond` wakes a parked vCPU when its VM has demand and a managed CPU is idle, or takes a core from another VM. |
@@ -105,9 +105,10 @@ But:
   with the offset the VMM measures, assuming the guest counter runs at
   the host's rate. On x86_64, the VMM refuses to restore or receive a
   VM whose TSC rate differs from the host's by more than 250 ppm.
-- **The shared page's address.** The page is no longer reported to the
-  guest as RAM, and the layout declares it, but it still sits at the fixed
-  address `0xFEDF_0000` instead of a PCI BAR ([#59](https://github.com/CMKL-APEX/pylon/issues/59)).
+- **VMs from v0.0.13.** A VM that v0.0.13 started keeps its shared page
+  at the fixed address `0xFEDF_0000` after an upgrade, until it reboots.
+  A VM with the page in a BAR can't be restored on or migrated to
+  v0.0.13 ([#59](https://github.com/CMKL-APEX/pylon/issues/59)).
 - **Lifecycle.** Snapshot and restore have been tested on one host
   only ([spec 12](https://github.com/CMKL-APEX/pylon/blob/main/spec/12-snapshot-restore.md)).
   Live migration has also been tested between two aarch64 hosts; on
@@ -133,7 +134,7 @@ The next release is `v0.0.14` ([milestone](https://github.com/CMKL-APEX/pylon/mi
 | Work | Issues |
 |---|---|
 | Measure what ends parks on x86_64; cut the wake-latency tail that remains. | [#52](https://github.com/CMKL-APEX/pylon/issues/52) |
-| Move the shared page into a PCI BAR; get a PCI ID. | [#59](https://github.com/CMKL-APEX/pylon/issues/59), [#64](https://github.com/CMKL-APEX/pylon/issues/64) |
+| Get a PCI ID. | [#64](https://github.com/CMKL-APEX/pylon/issues/64) |
 | MSHV: check that a signal-interrupted run returns cleanly. | [#65](https://github.com/CMKL-APEX/pylon/issues/65) |
 
 [Enhancements](developer-guide/enhancements.md) explains the design of

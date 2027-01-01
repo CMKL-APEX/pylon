@@ -2257,8 +2257,11 @@ components:
         gpa:
           type: integer
           format: int64
-          description: Guest physical address of the shared page.
-          default: 4276027392
+          nullable: true
+          description: |
+            Guest physical address of the shared page, for a running VM that came from a VMM up
+            to v0.0.13. Otherwise null: the page is in a BAR of the `pylon-kick` device. Booting
+            a VM clears it.
         initial_active_vcpus:
           type: integer
           format: int32

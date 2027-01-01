@@ -66,7 +66,7 @@ Line counts include tests and were taken on 2026-11-08.
 
 | File | Contents |
 |---|---|
-| `src/lib.rs` | `PylonMemoryBackend` (`/dev/pylon` from `pv-pylon`, `/dev/mem`, or a file), `TelemetryReader` and its `/proc` implementation, `PylonGuestAgent`. |
+| `src/lib.rs` | `PylonMemoryBackend` (`/dev/pylon` from `pv-pylon`, the `pylon-kick` device's BAR2, `/dev/mem`, or a file), `TelemetryReader` and its `/proc` implementation, `PylonGuestAgent`. |
 | `src/main.rs` | The binary. |
 
 ### `pylon/guest/linux`
