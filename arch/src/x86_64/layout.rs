@@ -119,8 +119,8 @@ pub const IOAPIC_SIZE: u64 = 0x20;
 // APIC
 pub const APIC_START: GuestAddress = GuestAddress(0xfee0_0000);
 
-/// Pylon shared page (`pylon_abi::PYLON_SHARED_PAGE_SIZE` bytes), mapped by the VMM when
-/// `--pylon` is on. It sits between the IOAPIC/TPM and the APIC, outside guest RAM. 64 KiB
+/// Pylon shared page (`pylon_abi::PYLON_SHARED_PAGE_SIZE` bytes), for a running VM that came
+/// from a VMM up to v0.0.13; otherwise the page is in `pylon-kick`'s BAR. It sits between the IOAPIC/TPM and the APIC, outside guest RAM. 64 KiB
 /// aligned, so a guest with 64 KiB pages can map it. `vmm::pylon` checks it against
 /// `pylon_abi::PYLON_DEFAULT_GPA`.
 pub const PYLON_SHARED_START: GuestAddress = GuestAddress(0xfedf_0000);

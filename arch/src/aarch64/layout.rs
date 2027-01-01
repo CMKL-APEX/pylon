@@ -135,8 +135,8 @@ pub const TPM_SIZE: u64 = 0x1000;
 /// Start of 64-bit RAM.
 pub const RAM_64BIT_START: GuestAddress = GuestAddress(0x1_0000_0000);
 
-/// Pylon shared page (`pylon_abi::PYLON_SHARED_PAGE_SIZE` bytes), mapped by the VMM when
-/// `--pylon` is on. It sits in the 32-bit reserved hole, outside guest RAM and the FDT's memory
+/// Pylon shared page (`pylon_abi::PYLON_SHARED_PAGE_SIZE` bytes), for a running VM that came
+/// from a VMM up to v0.0.13; otherwise the page is in `pylon-kick`'s BAR. It sits in the 32-bit reserved hole, outside guest RAM and the FDT's memory
 /// node. 64 KiB aligned, so a guest with 64 KiB pages can map it. `vmm::pylon` checks it against
 /// `pylon_abi::PYLON_DEFAULT_GPA`.
 pub const PYLON_SHARED_START: GuestAddress = GuestAddress(0xfedf_0000);

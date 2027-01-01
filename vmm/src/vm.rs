@@ -1331,7 +1331,12 @@ impl Vm {
 
         // Before the memory manager maps Pylon's shared page.
         {
-            let config = vm_config.lock().unwrap();
+            let mut config = vm_config.lock().unwrap();
+            if snapshot.is_none()
+                && let Some(pylon) = config.pylon.as_mut()
+            {
+                pylon::prepare_boot(pylon);
+            }
             pylon::configure_for_vm(
                 config.pylon.as_ref(),
                 config.cpus.boot_vcpus,

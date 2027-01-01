@@ -51,8 +51,8 @@ pub const VCPU_STATE_WAKING: u8 = 3;
 /// Sentinel value indicating no physical CPU is assigned to a vCPU slot.
 pub const PCPU_UNASSIGNED: u8 = u8::MAX;
 
-/// Fixed Guest Physical Address (GPA) where the Pylon shared page is mapped
-/// when exposed via direct MMIO/RAM region.
+/// Guest physical address where VMMs up to v0.0.13 map the shared page. Newer ones map it in
+/// [`PYLON_KICK_PAGE_BAR`], except for a VM that came running from such a VMM.
 pub const PYLON_DEFAULT_GPA: u64 = 0xFEDF_0000;
 
 /// Total size in bytes of the Pylon shared memory region (2 * 4096B pages).
@@ -76,13 +76,20 @@ pub const PYLON_KICK_REG_MAGIC: u64 = 0x00;
 pub const PYLON_KICK_REG_ABI_VERSION: u64 = 0x04;
 /// BAR0, read-only: `PylonHeader::num_vcpus`, which is also the number of MSI-X vectors.
 pub const PYLON_KICK_REG_NUM_VCPUS: u64 = 0x08;
-/// BAR0, read-only: low 32 bits of the shared page's guest physical address.
+/// BAR0, read-only: low 32 bits of the shared page's guest physical address, which is 0 while
+/// [`PYLON_KICK_PAGE_BAR`] isn't mapped.
 pub const PYLON_KICK_REG_SHM_GPA_LO: u64 = 0x0C;
 /// BAR0, read-only: high 32 bits of the shared page's guest physical address.
 pub const PYLON_KICK_REG_SHM_GPA_HI: u64 = 0x10;
 /// BAR0, write-only: the park doorbell. Any write exits the writing vCPU to the VMM, which
 /// parks it if its slot is `VCPU_STATE_PARKING`. The value is the vCPU index, for tracing.
 pub const PYLON_KICK_REG_PARK_DOORBELL: u64 = 0x40;
+
+/// `pylon-kick`'s BAR that holds the shared page, in its first [`PYLON_SHARED_PAGE_SIZE`]
+/// bytes. The rest is memory that Pylon doesn't use.
+pub const PYLON_KICK_PAGE_BAR: usize = 2;
+/// Size of [`PYLON_KICK_PAGE_BAR`]: a whole page for a guest with 64 KiB pages.
+pub const PYLON_KICK_PAGE_BAR_SIZE: u64 = 0x1_0000;
 
 /// Bytes of the shared page that nothing reads. They are atomics because the guest can write
 /// every byte of the page while the host holds a reference to it.

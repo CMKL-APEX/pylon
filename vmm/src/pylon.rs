@@ -21,16 +21,18 @@ use hypervisor::arch::x86::{MsrEntry, msr_index};
 use hypervisor::{HypervisorType, MemoryVisibility, Vcpu, Vm};
 use log::{info, warn};
 use option_parser::{OptionParser, OptionParserError};
+use pci::{PciBarRegion, UNASSIGNED_BAR_ADDRESS};
 use pylon_abi::clock::read_counter;
 use pylon_abi::{
-    MAX_VCPUS, PCPU_UNASSIGNED, PYLON_DEFAULT_GPA, PYLON_HOST_PAGE_OFFSET, PYLON_SHARED_PAGE_SIZE,
-    PYLON_SHM_FILE_SIZE, PylonHeader, PylonHostHeader, PylonHostPage, PylonHostVcpuSlot,
-    PylonSharedPage, PylonTelemetry, PylonVcpuSlot, VCPU_STATE_PARKED, VCPU_STATE_PARKING,
-    VCPU_STATE_RUNNING,
+    MAX_VCPUS, PCPU_UNASSIGNED, PYLON_DEFAULT_GPA, PYLON_HOST_PAGE_OFFSET,
+    PYLON_KICK_PAGE_BAR_SIZE, PYLON_SHARED_PAGE_SIZE, PYLON_SHM_FILE_SIZE, PylonHeader,
+    PylonHostHeader, PylonHostPage, PylonHostVcpuSlot, PylonSharedPage, PylonTelemetry,
+    PylonVcpuSlot, VCPU_STATE_PARKED, VCPU_STATE_PARKING, VCPU_STATE_RUNNING,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use vm_allocator::{GuestRegionError, MemorySlotAllocator};
+use vm_memory::bitmap::AtomicBitmap;
 use vm_memory::guest_memory::FileOffset;
 use vm_memory::mmap::MmapRegionError;
 use vm_memory::{GuestAddress, MmapRegion};
@@ -92,9 +94,11 @@ pub enum Error {
     #[error("--pylon is not supported on MSHV on aarch64")]
     UnsupportedHypervisor,
 
-    /// Invalid `gpa` parameter in `--pylon`.
-    #[error("Error parsing --pylon: invalid GPA {0}")]
-    InvalidGpa(String),
+    /// `gpa` in `--pylon`, which was removed.
+    #[error(
+        "Error parsing --pylon: gpa was removed; the shared page is in a BAR of pylon-kick, so drop gpa=<address>"
+    )]
+    GpaOptionRemoved,
 
     /// Invalid vCPU count for the Pylon shared page.
     #[error("Invalid Pylon vCPU count {0} (must be between 1 and {MAX_VCPUS})")]
@@ -266,8 +270,12 @@ impl fmt::Display for PylonPark {
 pub struct PylonConfig {
     /// Optional path to the `pylond` control plane Unix socket (e.g., `/run/pylon/pylond.sock`).
     pub socket: Option<PathBuf>,
-    /// Guest Physical Address where the shared page is mapped (defaults to `0xFEDF_0000`).
-    pub gpa: u64,
+    /// Where the shared page is, for a running VM that came from a VMM up to v0.0.13, which
+    /// mapped it at a fixed address. `None` once the VM has booted here: the page is then in
+    /// `pylon-kick`'s BAR (`spec/06-guest-kick-path.md` §4.2). Serialized even when `None`:
+    /// v0.0.13 refuses a `null`, but would map the page at its default if the field were
+    /// missing, away from where the guest uses it.
+    pub gpa: Option<u64>,
     /// Number of vCPUs initially active at VM boot (defaults to `boot_vcpus`).
     pub initial_active_vcpus: Option<u32>,
     /// Minimum guaranteed physical cores for this VM.
@@ -288,7 +296,7 @@ impl Default for PylonConfig {
     fn default() -> Self {
         PylonConfig {
             socket: None,
-            gpa: PYLON_DEFAULT_GPA,
+            gpa: None,
             initial_active_vcpus: None,
             min_cores: 1,
             max_cores: None,
@@ -301,7 +309,7 @@ impl Default for PylonConfig {
 
 impl PylonConfig {
     pub const SYNTAX: &'static str = "Pylon elastic core arbitration parameters \
-        \"[socket=<pylond_sock_path>,gpa=<hex_or_dec_gpa>,\
+        \"[socket=<pylond_sock_path>,\
         initial_active_vcpus=<n>,min_cores=<n>,max_cores=<n>,priority_weight=<n>,vm_id=<id>,\
         park=kvm|vmm]\"";
 
@@ -325,31 +333,14 @@ impl PylonConfig {
         if parser.is_set("shm") {
             return Err(Error::ShmOptionRemoved);
         }
+        if parser.is_set("gpa") {
+            return Err(Error::GpaOptionRemoved);
+        }
 
         let socket = parser
             .get("socket")
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from);
-
-        let gpa = if let Some(gpa_str) = parser.get("gpa") {
-            let trimmed = gpa_str.trim();
-            let parsed = if let Some(hex) = trimmed
-                .strip_prefix("0x")
-                .or_else(|| trimmed.strip_prefix("0X"))
-            {
-                u64::from_str_radix(hex, 16).map_err(|_| Error::InvalidGpa(gpa_str.clone()))?
-            } else {
-                trimmed
-                    .parse::<u64>()
-                    .map_err(|_| Error::InvalidGpa(gpa_str.clone()))?
-            };
-            if parsed % 4096 != 0 {
-                return Err(Error::InvalidGpa(gpa_str));
-            }
-            parsed
-        } else {
-            PYLON_DEFAULT_GPA
-        };
 
         let initial_active_vcpus = parser
             .convert::<u32>("initial_active_vcpus")
@@ -375,7 +366,7 @@ impl PylonConfig {
 
         Ok(PylonConfig {
             socket,
-            gpa,
+            gpa: None,
             initial_active_vcpus,
             min_cores,
             max_cores,
@@ -411,7 +402,10 @@ struct DaemonRegistrationPayload {
 /// VMM-side Pylon runtime state managing the shared memory file (the 8,192-byte `PylonSharedPage`
 /// the guest sees, then the `PylonHostPage` it doesn't) and per-vCPU park/wake primitives.
 pub struct PylonVmmState {
+    /// The VM's configuration, without `gpa`, which is in `fixed_gpa`.
     config: PylonConfig,
+    /// `PylonConfig::gpa`. A reboot clears it and keeps the rest of the state.
+    fixed_gpa: Mutex<Option<u64>>,
     boot_vcpus: u32,
     max_vcpus: u32,
     initial_active_vcpus: u32,
@@ -635,6 +629,7 @@ impl PylonVmmState {
 
         let state = Arc::new(Self {
             config: config.clone(),
+            fixed_gpa: Mutex::new(None),
             boot_vcpus,
             max_vcpus: num_vcpus,
             initial_active_vcpus,
@@ -963,49 +958,78 @@ impl PylonVmmState {
         Ok(Some(stream))
     }
 
-    /// Maps the 8,192-byte shared page, the start of the shared memory `memfd`, into guest
-    /// physical memory at `self.config.gpa` (`0xFEDF_0000` by default) with `MAP_SHARED`.
+    /// Where the shared page is, if it isn't in `pylon-kick`'s BAR (`PylonConfig::gpa`).
+    pub fn fixed_gpa(&self) -> Option<u64> {
+        *self.fixed_gpa.lock().unwrap()
+    }
+
+    /// Makes a guest region of the 8,192-byte shared page, the start of the shared memory
+    /// `memfd`, without mapping it in the guest yet.
     ///
-    /// The page gets its own hypervisor memory slot but stays out of `GuestMemory`, like a
-    /// device BAR: anything built from guest RAM (E820, PVH memmap, ACPI, hotplug layout)
-    /// would otherwise report it to the guest as RAM inside the 32-bit reserved hole. The
-    /// caller must keep the returned region alive as long as the VM.
-    pub fn setup_gpa_mapping(
+    /// The page gets its own hypervisor memory slot but stays out of `GuestMemory`: anything
+    /// built from guest RAM (E820, PVH memmap, ACPI, hotplug layout) would otherwise report it
+    /// to the guest as RAM.
+    fn page_region(
         &self,
+        gpa: GuestAddress,
         vm: &Arc<dyn Vm>,
         memory_slots: &Arc<MemorySlotAllocator>,
-    ) -> result::Result<Arc<GuestRegion>, Error> {
+    ) -> result::Result<GuestRegion, Error> {
         let shm_clone = self.shm_file.try_clone().map_err(Error::ShmOpen)?;
-        let file_offset = FileOffset::new(shm_clone, 0);
-
-        let mmap_region = MmapRegion::build(
-            Some(file_offset),
+        let mapping = MmapRegion::build(
+            Some(FileOffset::new(shm_clone, 0)),
             PYLON_SHARED_PAGE_SIZE,
             libc::PROT_READ | libc::PROT_WRITE,
             libc::MAP_SHARED,
         )
         .map_err(Error::MmapRegionBuild)?;
+        guest_region(mapping, gpa, vm, memory_slots)
+    }
 
-        let region = GuestRegion::from_mmap(
-            mmap_region,
-            GuestAddress(self.config.gpa),
-            Arc::clone(vm),
-            Arc::clone(memory_slots),
-            false,
-            false,
-            false,
-            MemoryVisibility::Shared,
-        )
-        .map_err(|e| Error::GuestRegionNew(self.config.gpa, e))?;
+    /// Maps the shared page into guest physical memory at `gpa`. The caller must keep the
+    /// returned region alive as long as the VM.
+    fn setup_gpa_mapping(
+        &self,
+        gpa: u64,
+        vm: &Arc<dyn Vm>,
+        memory_slots: &Arc<MemorySlotAllocator>,
+    ) -> result::Result<Arc<GuestRegion>, Error> {
+        let region = self.page_region(GuestAddress(gpa), vm, memory_slots)?;
         region.register().map_err(Error::CreateUserMemoryRegion)?;
 
         info!(
-            "Pylon: mapped 8192B shared memory page at GPA {:#x} (slot {})",
-            self.config.gpa,
+            "Pylon: mapped 8192B shared memory page at GPA {gpa:#x} (slot {})",
             region.slot().unwrap()
         );
 
         Ok(Arc::new(region))
+    }
+
+    /// The contents of `pylon-kick`'s `PYLON_KICK_PAGE_BAR`, for the device to map where the
+    /// guest places the BAR: the shared page, then zeroed memory to the end of the BAR.
+    ///
+    /// The rest is a mapping of its own because the `memfd` goes on with `PylonHostPage`, which
+    /// the guest must not see. It is backed at all because a guest access to a hole exits as
+    /// MMIO, and on aarch64 KVM can't decode every instruction that could make one.
+    pub fn bar_regions(
+        &self,
+        vm: &Arc<dyn Vm>,
+        memory_slots: &Arc<MemorySlotAllocator>,
+    ) -> result::Result<[PciBarRegion; 2], Error> {
+        let unassigned = GuestAddress(UNASSIGNED_BAR_ADDRESS);
+        let page = self.page_region(unassigned, vm, memory_slots)?;
+        let rest = MmapRegion::build(
+            None,
+            PYLON_KICK_PAGE_BAR_SIZE as usize - PYLON_SHARED_PAGE_SIZE,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+        )
+        .map_err(Error::MmapRegionBuild)?;
+        let rest = guest_region(rest, unassigned, vm, memory_slots)?;
+        Ok([
+            PciBarRegion::new(page),
+            PciBarRegion::with_bar_offset(rest, PYLON_SHARED_PAGE_SIZE as u64),
+        ])
     }
 
     /// Whether this state is the one a VM with `config` and these vCPU counts needs, as after
@@ -1898,15 +1922,25 @@ pub fn configure_for_vm(
         return Ok(());
     };
     let mut config = config.clone();
+    let fixed_gpa = config.gpa.take();
     config
         .park
         .get_or_insert(PylonPark::for_hypervisor(hypervisor_type));
-    if let Some(state) = global_state()
-        && state.serves(&config, boot_vcpus, max_vcpus)
-    {
-        return Ok(());
+    let state = match global_state() {
+        Some(state) if state.serves(&config, boot_vcpus, max_vcpus) => state,
+        _ => configure_global(&config, boot_vcpus, max_vcpus)?,
+    };
+    *state.fixed_gpa.lock().unwrap() = fixed_gpa;
+    Ok(())
+}
+
+/// Hook for `Vm::new` (`vmm/src/vm.rs`) for a VM that boots rather than being restored: its
+/// guest finds the shared page in `pylon-kick`'s BAR, so a fixed address left in the
+/// configuration no longer applies (`PylonConfig::gpa`).
+pub fn prepare_boot(config: &mut PylonConfig) {
+    if let Some(gpa) = config.gpa.take() {
+        info!("Pylon: the shared page moves from GPA {gpa:#x} to pylon-kick's BAR");
     }
-    configure_global(&config, boot_vcpus, max_vcpus).map(|_| ())
 }
 
 /// Returns the active global `PylonVmmState`, if `--pylon` was configured.
@@ -1960,23 +1994,46 @@ pub fn clear_global_state() {
     }
 }
 
-/// Hook for `MemoryManager::new` (`vmm/src/memory_manager.rs`): maps the Pylon shared page
-/// into guest physical memory if `--pylon` is active, then registers the VM with `pylond`,
-/// unless it is a live migration's destination, which registers later. The returned region
-/// must live as long as the VM.
+/// Makes an unregistered guest region of `mapping`, with a memory slot of its own.
+fn guest_region(
+    mapping: MmapRegion<AtomicBitmap>,
+    gpa: GuestAddress,
+    vm: &Arc<dyn Vm>,
+    memory_slots: &Arc<MemorySlotAllocator>,
+) -> result::Result<GuestRegion, Error> {
+    GuestRegion::from_mmap(
+        mapping,
+        gpa,
+        Arc::clone(vm),
+        Arc::clone(memory_slots),
+        false,
+        false,
+        false,
+        MemoryVisibility::Shared,
+    )
+    .map_err(|e| Error::GuestRegionNew(gpa.0, e))
+}
+
+/// Hook for `MemoryManager::new` (`vmm/src/memory_manager.rs`): if `--pylon` is active,
+/// registers the VM with `pylond`, unless it is a live migration's destination, which registers
+/// later. It maps the shared page first if that is at a fixed address (`PylonConfig::gpa`);
+/// otherwise `pylon-kick` maps it. The returned region must live as long as the VM.
 pub fn setup_memory_region(
     vm: &Arc<dyn Vm>,
     memory_slots: &Arc<MemorySlotAllocator>,
 ) -> result::Result<Option<Arc<GuestRegion>>, Error> {
     if let Some(state) = global_state() {
-        let region = state.setup_gpa_mapping(vm, memory_slots)?;
+        let region = state
+            .fixed_gpa()
+            .map(|gpa| state.setup_gpa_mapping(gpa, vm, memory_slots))
+            .transpose()?;
         state.register();
         if state.park() == PylonPark::Kvm
             && let Err(e) = vm.set_halt_poll_ns(PARK_IN_KVM_HALT_POLL_NS)
         {
             warn!("Pylon: failed to turn halt polling off: {e}");
         }
-        Ok(Some(region))
+        Ok(region)
     } else {
         Ok(None)
     }
@@ -2115,7 +2172,7 @@ mod tests {
     fn test_pylon_config_parse_valid_and_defaults() {
         let cfg = PylonConfig::parse("").unwrap();
         assert_eq!(cfg.socket, None);
-        assert_eq!(cfg.gpa, PYLON_DEFAULT_GPA);
+        assert_eq!(cfg.gpa, None);
         assert_eq!(cfg.initial_active_vcpus, None);
         assert_eq!(cfg.min_cores, 1);
         assert_eq!(cfg.max_cores, None);
@@ -2124,12 +2181,11 @@ mod tests {
         assert_eq!(cfg.park, None);
 
         let full = PylonConfig::parse(
-            "socket=/run/pylon/pylond.sock,gpa=0xfedf0000,\
+            "socket=/run/pylon/pylond.sock,\
              initial_active_vcpus=2,min_cores=1,max_cores=8,priority_weight=250,vm_id=42,park=vmm",
         )
         .unwrap();
         assert_eq!(full.socket, Some(PathBuf::from("/run/pylon/pylond.sock")));
-        assert_eq!(full.gpa, 0xFEDF_0000);
         assert_eq!(full.initial_active_vcpus, Some(2));
         assert_eq!(full.min_cores, 1);
         assert_eq!(full.max_cores, Some(8));
@@ -2195,8 +2251,28 @@ mod tests {
         let fork: PylonConfig = serde_json::from_str(r#"{"vm_id": 7, "park": "kvm"}"#).unwrap();
         assert_eq!(fork.vm_id, 7);
         assert_eq!(fork.park, Some(PylonPark::Kvm));
-        assert_eq!(fork.gpa, PYLON_DEFAULT_GPA);
+        assert_eq!(fork.gpa, None);
         assert_eq!(fork.min_cores, 1);
+    }
+
+    /// v0.0.13 refuses a `gpa` that is `null`, but takes its default for a missing one, so the
+    /// field is always there (`spec/12-snapshot-restore.md` §3.1). One that v0.0.13 saved has
+    /// the page's address.
+    #[test]
+    fn test_pylon_config_gpa_across_versions() {
+        let mut cfg = PylonConfig::parse("").unwrap();
+        let json = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(json.get("gpa"), Some(&serde_json::Value::Null));
+
+        let old: PylonConfig = serde_json::from_str(r#"{"gpa": 4276027392}"#).unwrap();
+        assert_eq!(old.gpa, Some(PYLON_DEFAULT_GPA));
+        // Saved again before a reboot, it stays.
+        let json = serde_json::to_string(&old).unwrap();
+        assert_eq!(serde_json::from_str::<PylonConfig>(&json).unwrap(), old);
+
+        cfg.gpa = old.gpa;
+        prepare_boot(&mut cfg);
+        assert_eq!(cfg.gpa, None);
     }
 
     /// A reboot keeps the VM's Pylon state; another configuration or vCPU count needs a new
@@ -2219,15 +2295,10 @@ mod tests {
             PylonConfig::parse("shm=/dev/shm/vm1-pylon,socket=/run/pylon/pylond.sock"),
             Err(Error::ShmOptionRemoved)
         ));
-        // Invalid hex GPA
+        // The removed gpa option
         assert!(matches!(
-            PylonConfig::parse("gpa=0xnothex"),
-            Err(Error::InvalidGpa(_))
-        ));
-        // Unaligned GPA
-        assert!(matches!(
-            PylonConfig::parse("gpa=0xfedf0123"),
-            Err(Error::InvalidGpa(_))
+            PylonConfig::parse("gpa=0xfedf0000"),
+            Err(Error::GpaOptionRemoved)
         ));
         // Unknown option
         assert!(matches!(
@@ -3372,8 +3443,7 @@ mod tests {
     fn test_real_kvm_vcpu_counter_offset_and_idle_timer() {
         use hypervisor::HypervisorVmConfig;
 
-        let cfg =
-            PylonConfig::parse("park=vmm,gpa=0x8000,vm_id=44,initial_active_vcpus=1").unwrap();
+        let cfg = PylonConfig::parse("park=vmm,vm_id=44,initial_active_vcpus=1").unwrap();
         let state = PylonVmmState::new(&cfg, 1, 1).unwrap();
         state.set_managed();
 
@@ -3417,8 +3487,7 @@ mod tests {
 
         extern "C" fn handle_signal(_: i32, _: *mut libc::siginfo_t, _: *mut libc::c_void) {}
 
-        let cfg =
-            PylonConfig::parse("park=vmm,gpa=0x8000,vm_id=43,initial_active_vcpus=1").unwrap();
+        let cfg = PylonConfig::parse("park=vmm,vm_id=43,initial_active_vcpus=1").unwrap();
         let state = PylonVmmState::new(&cfg, 1, 1).unwrap();
         state.set_managed();
 
@@ -3449,7 +3518,7 @@ mod tests {
             }
         }
         let _pylon_region = state
-            .setup_gpa_mapping(&vm, &test_memory_slots())
+            .setup_gpa_mapping(0x8000, &vm, &test_memory_slots())
             .expect("failed to map Pylon shared page");
 
         // A guest that never agrees to park: `jmp $` at GPA 0x1000.
@@ -3570,10 +3639,9 @@ mod tests {
             extern "C" fn handle_signal(_: i32, _: *mut libc::siginfo_t, _: *mut libc::c_void) {}
 
             let hv = hypervisor::new().ok()?;
-            let cfg = PylonConfig::parse(&format!(
-                "park=vmm,gpa=0x8000,vm_id={vm_id},initial_active_vcpus=1",
-            ))
-            .unwrap();
+            let cfg =
+                PylonConfig::parse(&format!("park=vmm,vm_id={vm_id},initial_active_vcpus=1",))
+                    .unwrap();
             let state = PylonVmmState::new(&cfg, 1, 1).unwrap();
             state.set_managed();
             let vm = hv
@@ -3601,7 +3669,7 @@ mod tests {
                 }
             }
             let pylon_region = state
-                .setup_gpa_mapping(&vm, &test_memory_slots())
+                .setup_gpa_mapping(0x8000, &vm, &test_memory_slots())
                 .expect("failed to map Pylon shared page");
             guest_mem
                 .write_slice(&0x1400_0000u32.to_le_bytes(), code_gpa)
@@ -3818,8 +3886,7 @@ mod tests {
         use crate::GuestMemory;
 
         // Map Pylon shared page at GPA 0x8000 so 16-bit real-mode guest code can address it directly.
-        let cfg =
-            PylonConfig::parse("park=vmm,gpa=0x8000,vm_id=42,initial_active_vcpus=1").unwrap();
+        let cfg = PylonConfig::parse("park=vmm,vm_id=42,initial_active_vcpus=1").unwrap();
         let state = PylonVmmState::new(&cfg, 1, 1).unwrap();
         state.set_managed();
 
@@ -3851,7 +3918,7 @@ mod tests {
         }
 
         let pylon_region = state
-            .setup_gpa_mapping(&vm, &test_memory_slots())
+            .setup_gpa_mapping(0x8000, &vm, &test_memory_slots())
             .expect("failed to map Pylon shared page into KVM guest GPA 0x8000");
         assert_eq!(pylon_region.slot(), Some(1));
         // The page has a memory slot of its own and stays out of guest RAM (K4).
