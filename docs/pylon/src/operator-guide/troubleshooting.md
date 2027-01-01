@@ -13,8 +13,10 @@ Look for these lines in the VMM's log:
 
 Also check that two VMs don't share a `vm_id`. `pylond` rejects the
 second while the first VM's VMM runs, and logs `Rejected registration
-of VM <id>: ... a running VMM already registered this vm_id`. The VMM
-doesn't see the rejection, so look in `pylond`'s log.
+of VM <id>: ... a running VMM already registered this vm_id`. The
+second VM's VMM logs the rejection too, and the VM runs unmanaged. Only
+the source of a failed live migration tries again by itself, every 5
+seconds, until the destination's VMM lets go of the `vm_id`.
 
 ## Parked vCPUs never wake
 

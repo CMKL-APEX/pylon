@@ -58,6 +58,8 @@ pub(crate) struct SessionControl {
     evt: EventFd,
     /// Set while the VM must not be registered.
     leaving: AtomicBool,
+    /// Set by `rejoin` while a taken `vm_id` is worth trying again.
+    retry_taken: AtomicBool,
     /// Set by the session thread once it has closed its session for a leave.
     left: Mutex<bool>,
     left_changed: Condvar,
@@ -68,6 +70,7 @@ impl SessionControl {
         Ok(Self {
             evt: EventFd::new(libc::EFD_NONBLOCK)?,
             leaving: AtomicBool::new(false),
+            retry_taken: AtomicBool::new(false),
             left: Mutex::new(false),
             left_changed: Condvar::new(),
         })
@@ -88,7 +91,10 @@ impl SessionControl {
     }
 
     /// Lets the session thread register the VM again after `leave`. Does nothing otherwise.
-    pub(crate) fn rejoin(&self) {
+    /// With `retry_taken`, the thread keeps trying while `pylond` says that the `vm_id` is
+    /// taken.
+    pub(crate) fn rejoin(&self, retry_taken: bool) {
+        self.retry_taken.store(retry_taken, Ordering::SeqCst);
         if self.leaving.swap(false, Ordering::SeqCst) {
             let _ = self.evt.write(1);
         }
@@ -136,7 +142,8 @@ enum Attempt {
     /// `pylond` accepted the VM without a session (`pylond` 0.0.8): it can't tell the VMM when
     /// it goes away, so there is nothing more to do.
     NoSession,
-    /// Refused, or nothing listens at the socket: wait for a new socket.
+    /// Refused, or nothing listens at the socket: wait for a new socket, unless the `vm_id`
+    /// is taken and expected to become free.
     Refused(Error),
     /// No reply: try again soon.
     NoReply(Error),
@@ -163,13 +170,7 @@ fn attempt(state: &PylonVmmState, socket_path: &Path) -> Attempt {
             );
             return Attempt::NoSession;
         }
-        Err(e @ (Error::DaemonConnect(_) | Error::DaemonRejected(_))) => {
-            warn!(
-                "Pylon: failed to register VM {vm_id} with pylond at {socket_path:?}: {e}; it \
-                 runs unmanaged until a pylond listens there again"
-            );
-            Attempt::Refused(e)
-        }
+        Err(e @ (Error::DaemonConnect(_) | Error::DaemonRejected(_))) => Attempt::Refused(e),
         Err(e) => {
             warn!("Pylon: failed to register VM {vm_id} with pylond at {socket_path:?}: {e}");
             Attempt::NoReply(e)
@@ -200,6 +201,8 @@ fn run(
     let mut tried = None;
     let mut retries = 0;
     let taken_until = Instant::now() + TAKEN_RETRY_FOR;
+    // When a source that joins again tries its taken `vm_id` next.
+    let mut rejoin_at: Option<Instant> = None;
     loop {
         if control.is_leaving() {
             // A live migration's source, paused: no session, and no registration until the
@@ -216,6 +219,7 @@ fn run(
             // Joining again tries the socket at once.
             tried = None;
             retries = 0;
+            rejoin_at = None;
             continue;
         }
         let Some(vmm) = state.upgrade() else {
@@ -232,8 +236,14 @@ fn run(
             );
             return;
         }
-        let mut wait = SOCKET_POLL_INTERVAL;
-        if identity.is_some() && (identity != tried || retries > 0) {
+        // Other files changing in the socket's directory also end a wait, so the time of the
+        // next try is kept apart from it.
+        let until_rejoin = rejoin_at
+            .filter(|_| identity.is_some())
+            .map(|at| at.saturating_duration_since(Instant::now()));
+        let mut wait = until_rejoin.unwrap_or(SOCKET_POLL_INTERVAL);
+        let rejoin_due = until_rejoin == Some(Duration::ZERO);
+        if identity.is_some() && (identity != tried || retries > 0 || rejoin_due) {
             if !vmm.all_vcpus_running() {
                 // A vCPU the last `pylond` parked hasn't run yet: register only once it has
                 // (`spec/10-pylond-restart.md` §6 V5).
@@ -247,6 +257,7 @@ fn run(
                 continue;
             }
             tried = identity;
+            let rejoining = rejoin_at.take().is_some();
             match attempt(&vmm, socket_path) {
                 Attempt::Session(stream) => {
                     send_report(&mut report, Ok(()));
@@ -268,6 +279,7 @@ fn run(
                     let Some(vmm) = state.upgrade() else {
                         return;
                     };
+                    control.retry_taken.store(false, Ordering::SeqCst);
                     if vmm.set_unmanaged() {
                         warn!(
                             "Pylon: pylond closed the session of VM {}; it runs unmanaged \
@@ -283,6 +295,27 @@ fn run(
                 }
                 Attempt::Refused(e) => {
                     retries = 0;
+                    let vm_id = vmm.config().vm_id;
+                    if report.is_none()
+                        && is_taken(&e)
+                        && control.retry_taken.load(Ordering::SeqCst)
+                    {
+                        if !rejoining {
+                            warn!(
+                                "Pylon: failed to register VM {vm_id} with pylond at \
+                                 {socket_path:?}: {e}; it runs unmanaged and tries again every \
+                                 {SOCKET_POLL_INTERVAL:?}"
+                            );
+                        }
+                        wait = SOCKET_POLL_INTERVAL;
+                        rejoin_at = Some(Instant::now() + wait);
+                    } else {
+                        warn!(
+                            "Pylon: failed to register VM {vm_id} with pylond at \
+                             {socket_path:?}: {e}; it runs unmanaged until a pylond listens \
+                             there again"
+                        );
+                    }
                     if report.is_some() {
                         if !is_taken(&e) || Instant::now() >= taken_until {
                             send_report(&mut report, Err(e));

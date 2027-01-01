@@ -750,8 +750,12 @@ impl PylonVmmState {
     }
 
     /// Registers the VM again after `leave`, as after a `pylond` restart. Doesn't wait.
-    pub fn rejoin(&self) {
-        self.session_control.rejoin();
+    ///
+    /// `retry_taken` is for a failed migration, whose destination may hold the `vm_id` on the
+    /// same `pylond` until its VMM exits: the VM then keeps trying to register. A destination
+    /// that runs the VM holds the `vm_id` for good.
+    pub fn rejoin(&self, retry_taken: bool) {
+        self.session_control.rejoin(retry_taken);
     }
 
     /// Where vCPUs park, for logs.
@@ -1981,9 +1985,9 @@ pub fn leave_pylond() {
 
 /// Hook for a live migration's source whose VM stays (`vmm/src/lib.rs`): joins `pylond` again
 /// (`PylonVmmState::rejoin`).
-pub fn rejoin_pylond() {
+pub fn rejoin_pylond(retry_taken: bool) {
     if let Some(state) = global_state() {
-        state.rejoin();
+        state.rejoin(retry_taken);
     }
 }
 
@@ -2999,9 +3003,59 @@ mod tests {
         ));
 
         // Joining registers again at once.
-        state.rejoin();
+        state.rejoin(false);
         let _session = accept_session(&listener);
         wait_until("the VM is managed again", || state.is_managed());
+    }
+
+    /// The source of a failed migration keeps trying to join `pylond` while the destination
+    /// holds its `vm_id`; a source kept next to a running destination tries once
+    /// (`spec/13-live-migration.md` §3.3).
+    #[test]
+    fn test_only_a_failed_migrations_source_retries_a_taken_vm_id() {
+        for (vm_id, retry_taken) in [(97, true), (98, false)] {
+            let dir = TempDir::new().unwrap();
+            let sock_path = dir.path().join("pylond.sock");
+            let cfg = PylonConfig::parse(&format!(
+                "park=vmm,socket={},vm_id={vm_id}",
+                sock_path.display()
+            ))
+            .unwrap();
+            let state = PylonVmmState::new(&cfg, 1, 1).unwrap();
+            state.on_vcpu_thread_start(0, || None);
+            let listener = UnixListener::bind(&sock_path).unwrap();
+            state.register();
+            let session = accept_session(&listener);
+            wait_until("the VM is managed", || state.is_managed());
+            state.leave();
+            drop(session);
+
+            listener.set_nonblocking(false).unwrap();
+            let server = serve_one_registration(
+                listener,
+                br#"{"accepted":false,"message":"a running VMM already registered this vm_id"}"#,
+            );
+            state.rejoin(retry_taken);
+            let (_, _, listener) = server.join().unwrap();
+            let refused_at = Instant::now();
+            wait_until("the VM is unmanaged", || !state.is_managed());
+
+            // Another file in the socket's directory doesn't bring the next try forward.
+            fs::write(dir.path().join("other"), b"").unwrap();
+            if retry_taken {
+                let _session = accept_session(&listener);
+                assert!(refused_at.elapsed() > Duration::from_secs(4));
+                wait_until("the VM is managed again", || state.is_managed());
+            } else {
+                listener.set_nonblocking(true).unwrap();
+                thread::sleep(Duration::from_secs(6));
+                assert!(matches!(
+                    listener.accept(),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock
+                ));
+                assert!(!state.is_managed());
+            }
+        }
     }
 
     #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
