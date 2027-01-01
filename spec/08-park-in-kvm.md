@@ -901,6 +901,38 @@ extra slow wakes may be chance, or CPUs idling more deeply without the
 firings (the deep state takes 133 µs to leave); the runs don't settle
 it. The gain is too small to accept that risk.
 
+### 7.8 Packets wake a VM with no core (2027-01-01, #57)
+
+The host RX doorbell of spec 02 has no producer, so #57 says that only a
+timer wakes a VM with no core. That holds for `park=vmm`. Inside KVM, the
+virtio-net interrupt for the packet wakes the halted vCPU (§3.2), which
+then runs on the shared vCPU queue.
+
+**Setup.** `pylon/bench/zero-core/ping.sh`: two 4-vCPU guests (Linux 6.8,
+`pylon-guest-agent`, no `pv-pylon`) on three managed CPUs, `min_cores=0`.
+VM 1 is busy on every vCPU and VM 2 is idle. The host pings VM 2 300 times
+over a tap, 200 ms apart, and samples its `current_cores` from `pylond`
+meanwhile. The host was itself a VM (x86_64, Linux 7.3, nested KVM) with
+16 vCPUs, so the times aren't bare-metal ones.
+
+| | `park=kvm`, run 1 | `park=kvm`, run 2 | `park=vmm` |
+|---|---|---|---|
+| Pings answered | 300 of 300 | 300 of 300 | 0 of 300 |
+| Round trip, average | 0.31 ms | 0.30 ms | - |
+| Round trip, maximum | 0.99 ms | 0.63 ms | - |
+| Samples with no core | 1,948 of 1,965 | 1,990 of 1,995 | 3,047 of 3,047 |
+| Time woken with no core | 681 ms | 622 ms | 0 |
+| Core time | 553 ms | 162 ms | 0 |
+
+- **With `park=kvm`, no doorbell is needed.** VM 2 answered every ping,
+  nearly always without a core. It held one in under 1% of the
+  samples; the test doesn't record why.
+- **With `park=vmm`, VM 2 is unreachable** while it has no core. It
+  doesn't even answer ARP. Only this park still needs a producer for the
+  doorbell.
+- **Not tested:** bare metal, aarch64, a host without `scx_pylon`,
+  vhost-user and passthrough devices, and throughput.
+
 ## 8. Alternatives Considered
 
 **(c) VMM polling.**

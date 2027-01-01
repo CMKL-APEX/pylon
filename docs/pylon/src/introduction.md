@@ -36,7 +36,7 @@ going through the normal scheduler.
   and a priority weight. They can be changed at runtime without
   restarting the VM.
 - **Scale to zero.** A VM can hold no cores at all and be woken when its
-  next timer is due.
+  next timer is due or, when it parks inside KVM, when a packet arrives.
 - **Kernel-level handoff.** On a kernel with `sched_ext`, the
   `scx_pylon` BPF scheduler runs whichever vCPU thread `pylond` assigned
   to a core, read straight from a memory-mapped BPF map.
