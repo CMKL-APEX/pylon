@@ -90,7 +90,7 @@ wait, an `eventfd`, and a BPF ring buffer.
 | `runnable_threads`, `head_wait_tsc`, `guest_heartbeat`, `stranded_work_bitmap`, `in_critical_section` | Guest agent / `pv-pylon` (untrusted) | Every 1 to 50 ms | Fallback sweep (§3.4) |
 | `next_timer_tsc` (guest), `park_timer_deadline_tsc` (VMM) | Guest / VMM | When re-armed | Their value is a deadline (§3.3); a change by doorbell or fallback |
 | Host RX doorbell (needed only with `park=vmm`, spec 08 §7.8) | Nobody yet (tests only) | — | Fallback sweep |
-| Revocation deadline, `FORCE_HANDOFF_US`, re-signal backoffs, `WOKEN_DEMAND_US`, `WOKEN_GRANT_HOLD_US`, `SHARE_ROTATION_US`, `FLOOR_PREEMPT_INTERVAL_US`, `SPARE_CORE_TENURE_US` | Engine | Known when set | Deadline (§3.3) |
+| Revocation deadline, `FORCE_HANDOFF_US`, re-signal backoffs, `WOKEN_DEMAND_US`, `WOKEN_GRANT_HOLD_US`, `TIMER_GRANT_HOLD_US`, `SHARE_ROTATION_US`, `FLOOR_PREEMPT_INTERVAL_US`, `SPARE_CORE_TENURE_US` | Engine | Known when set | Deadline (§3.3) |
 
 Metering (`meter_core_residency`, the woken time in
 `track_woken_vcpus`) accrues the time since the last sweep, so it is
@@ -142,7 +142,8 @@ which a later sweep would act with no input changed:
   `first_signal_tsc + FORCE_HANDOFF_US`;
 - per orphaned donor and unwoken recipient: the next re-signal;
 - per woken vCPU not yet long: `since_tsc + WOKEN_DEMAND_US`;
-- per woken grant: `granted + WOKEN_GRANT_HOLD_US`;
+- per woken grant: `granted + WOKEN_GRANT_HOLD_US`, or
+  `TIMER_GRANT_HOLD_US` for a VM that parks in the VMM;
 - per VM that parks in the VMM: each `park_timer_deadline_tsc` and,
   with no core, `next_timer_tsc`;
 - per VM that can't take a core yet: its `floor_preempt_tsc +

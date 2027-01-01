@@ -101,6 +101,10 @@ But:
   one that another VM has held for 1 s and doesn't want. Until there is
   one, or when the VM is at its `max_cores`, tasks sleeping on that vCPU
   don't wake ([#195](https://github.com/CMKL-APEX/pylon/issues/195)).
+  When a VM holds no core, a due timer gets it one for at least 4 ms.
+  Next to a busy VM, that serves sleeping tasks in many cases but not
+  all: a vCPU that got the core may spin on one that is still parked
+  ([#197](https://github.com/CMKL-APEX/pylon/issues/197)).
   Inside KVM, KVM fires the timer itself.
 - **Critical sections.** Nothing writes `in_critical_section`, so donor
   selection can't avoid lock holders. This isn't planned: on aarch64,

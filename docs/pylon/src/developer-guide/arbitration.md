@@ -153,6 +153,15 @@ woken once it has its core, and `runnable_threads` shows its work only
 from the agent's next report: its VM would otherwise give the core back
 in the next sweep, before the vCPU ran on it.
 
+A VM that parks in the VMM keeps a core it got for a zero-core wakeup
+in the same way, but for `TIMER_GRANT_HOLD_US` (4 ms), whatever its agent
+reports. Before, a busy VM took the core back before the guest had
+handled the timer ([#197](https://github.com/CMKL-APEX/pylon/issues/197)).
+If the timer was still due, the two VMs traded the core nonstop. If it
+had fired but the guest hadn't armed the next one, nothing asked for a
+core for that vCPU again. A report doesn't end the hold, because the
+agent's own vCPU would then park before the agent armed its next timer.
+
 **Urgency** orders VMs in phase 3. `head_wait` is `now_tsc -
 head_wait_tsc` (0 if the guest reports no waiting thread), or the
 longest wake if that is longer:
@@ -244,8 +253,10 @@ that order, while it needs more cores (desired minus committed):
    `stranded_work_bitmap` whose
    vCPU is free (clearing that bit): the guest tasks queued on it can't
    run until it has a core. Else the longest-woken free vCPU: it is
-   already running, so it needs no wake-up. Else the lowest-numbered
-   free vCPU whose parked timer is due, else the lowest-numbered free
+   already running, so it needs no wake-up. Else a free vCPU whose
+   parked timer is due: the one parked longest if the VM parks in the
+   VMM, so that a vCPU spinning on another one can't keep it from
+   running, otherwise the lowest-numbered. Else the lowest-numbered free
    vCPU. A vCPU is *free* when it is
    `PARKED` and its `assigned_pcpu` is unassigned; a vCPU with a CPU on
    its way is still `PARKED` but already assigned or reserved. If the VM
