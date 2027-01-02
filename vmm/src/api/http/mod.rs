@@ -116,6 +116,10 @@ impl HttpError {
 
 /// Maps an [`ApiError`] to an HTTP [`StatusCode`].
 fn api_error_status_code(error: &ApiError) -> StatusCode {
+    if matches!(error, ApiError::VmmShuttingDown) {
+        return StatusCode::ServiceUnavailable;
+    }
+
     let source = error.source();
 
     // The migration endpoints report state conflicts with a `MigratableError`,
@@ -664,6 +668,14 @@ mod tests {
                 MigrationConflictError::TooLateToCancel.into()
             ))),
             StatusCode::Conflict
+        );
+    }
+
+    #[test]
+    fn test_vmm_shutting_down_maps_to_service_unavailable() {
+        assert_eq!(
+            api_error_status_code(&ApiError::VmmShuttingDown),
+            StatusCode::ServiceUnavailable
         );
     }
 
