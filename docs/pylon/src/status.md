@@ -97,13 +97,12 @@ But:
   network goes silent: nothing on the host feeds the receive doorbell.
   That isn't planned ([#57](https://github.com/CMKL-APEX/pylon/issues/57)).
 - **Timers with `park=vmm`.** When a VM holds a core, a due timer on one
-  of its parked vCPUs is served only with a spare core: an idle one, or
-  one that another VM has held for 1 s and doesn't want. Until there is
-  one, or when the VM is at its `max_cores`, tasks sleeping on that vCPU
-  don't wake ([#195](https://github.com/CMKL-APEX/pylon/issues/195)).
-  When a VM holds no core, a due timer gets it one for at least 4 ms.
-  Next to a busy VM, that serves sleeping tasks in many cases but not
-  all: a vCPU that got the core may spin on one that is still parked
+  of its parked vCPUs is served at once only with a spare core: an idle
+  one, or one that another VM has held for 1 s and doesn't want
+  ([#195](https://github.com/CMKL-APEX/pylon/issues/195)). Otherwise it
+  waits until a core of its own VM rotates to that vCPU. Each vCPU keeps
+  its core for 100 ms, so tasks that sleep can wake late. When a VM holds
+  no core, a due timer gets it one for at least 4 ms
   ([#197](https://github.com/CMKL-APEX/pylon/issues/197)).
   Inside KVM, KVM fires the timer itself.
 - **Critical sections.** Nothing writes `in_critical_section`, so donor
