@@ -38,7 +38,9 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::os::fd::RawFd;
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::mpsc::{RecvError, SendError, Sender, channel};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{RecvError, Sender, channel};
 use std::time::Duration;
 
 use log::{debug, info, warn};
@@ -77,9 +79,9 @@ pub enum ApiError {
     #[error("Cannot write to EventFd")]
     EventFdWrite(#[source] io::Error),
 
-    /// API request send error
-    #[error("API request send error")]
-    RequestSend(#[source] SendError<ApiRequest>),
+    /// The VMM stopped before it got to the request.
+    #[error("The VMM is shutting down and did not handle the request")]
+    VmmShuttingDown,
 
     /// Wrong response payload type
     #[error("Wrong response payload type")]
@@ -963,12 +965,27 @@ fn get_response<Action: ApiAction>(
     let (response_sender, response_receiver) = channel();
 
     let request = action.request(data, response_sender);
+    let started = Arc::new(AtomicBool::new(false));
+    let request_started = Arc::clone(&started);
+    let request: ApiRequest = Box::new(move |vmm| {
+        request_started.store(true, Ordering::Release);
+        request(vmm)
+    });
 
     // Send the VM request.
-    api_sender.send(request).map_err(ApiError::RequestSend)?;
+    api_sender
+        .send(request)
+        .map_err(|_| ApiError::VmmShuttingDown)?;
     api_evt.write(1).map_err(ApiError::EventFdWrite)?;
 
-    response_receiver.recv().map_err(ApiError::ResponseRecv)?
+    // An exiting VMM drops the requests it hasn't started.
+    response_receiver.recv().map_err(|e| {
+        if started.load(Ordering::Acquire) {
+            ApiError::ResponseRecv(e)
+        } else {
+            ApiError::VmmShuttingDown
+        }
+    })?
 }
 
 fn get_response_body<Action: ApiAction<ResponseBody = Option<Body>>>(
@@ -2181,12 +2198,38 @@ impl ApiAction for VmNmi {
 mod tests {
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
-    use std::{assert_matches, env, fs, process};
+    use std::{assert_matches, env, fs, process, thread};
 
     use super::*;
     use crate::external_fds::tests::vfio_target;
     use crate::tests::test_fd;
     use crate::vm_config::TcpConsoleConfig;
+
+    #[test]
+    fn test_unhandled_request_reports_vmm_shutdown() {
+        let api_evt = EventFd::new(0).unwrap();
+
+        // The VMM exits with the request still queued.
+        let (api_sender, api_receiver) = channel();
+        let vmm = thread::spawn({
+            let api_evt = api_evt.try_clone().unwrap();
+            move || {
+                api_evt.read().unwrap();
+                drop(api_receiver);
+            }
+        });
+        assert_matches!(
+            VmPause.send(api_evt.try_clone().unwrap(), api_sender.clone(), ()),
+            Err(ApiError::VmmShuttingDown)
+        );
+        vmm.join().unwrap();
+
+        // The VMM is already gone.
+        assert_matches!(
+            VmPause.send(api_evt, api_sender, ()),
+            Err(ApiError::VmmShuttingDown)
+        );
+    }
 
     struct TestDir {
         path: PathBuf,

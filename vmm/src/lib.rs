@@ -13,7 +13,7 @@ use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::panic::AssertUnwindSafe;
 #[cfg(feature = "guest_debug")]
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "guest_debug")]
 use std::sync::mpsc;
 use std::sync::mpsc::{Receiver, RecvError, RecvTimeoutError, SendError, Sender, channel};
@@ -2004,6 +2004,7 @@ impl Vmm {
         mem_send: &mut SendAdditionalConnections,
         ctx: &mut OngoingMigrationContext,
         cancel_migration: &AtomicBool,
+        vm_paused: &AtomicBool,
     ) -> result::Result<(), MigratableError> {
         let mut mem_ctx = MemoryMigrationContext::new();
 
@@ -2018,9 +2019,7 @@ impl Vmm {
             cancel_migration,
         )?;
         let downtime_begin = Instant::now();
-        if vm.get_state() != VmState::Paused {
-            vm.pause()?;
-        }
+        Self::pause_for_migration(vm, vm_paused)?;
 
         // Send last batch of dirty pages: final iteration
         {
@@ -2044,6 +2043,18 @@ impl Vmm {
         Ok(())
     }
 
+    /// Pauses the VM unless it already is, and reports it through `vm_paused`.
+    fn pause_for_migration(
+        vm: &mut Vm,
+        vm_paused: &AtomicBool,
+    ) -> result::Result<(), MigratableError> {
+        if vm.get_state() != VmState::Paused {
+            vm.pause()?;
+        }
+        vm_paused.store(true, Ordering::Release);
+        Ok(())
+    }
+
     /// Performs a migration.
     ///
     /// Runs after-migration cleanup only on success. Callers must handle failed
@@ -2055,6 +2066,7 @@ impl Vmm {
         seccomp_filters: &MigrationSeccompFilters,
         vm_moved_to_destination: &mut bool,
         cancellation: &MigrationCancellation,
+        vm_paused: &AtomicBool,
     ) -> result::Result<(), MigratableError> {
         // State machine that is updated with more context as we progress.
         let mut ctx = OngoingMigrationContext::new();
@@ -2166,6 +2178,7 @@ impl Vmm {
                     &mut mem_send,
                     &mut ctx,
                     cancellation.requested(),
+                    vm_paused,
                 )
                 .inspect_err(|_| {
                     if let Err(e) = mem_send.cleanup_workers() {
@@ -2179,9 +2192,7 @@ impl Vmm {
             // No need for precopy: just pause VM
             (MigrationMode::MemFDs, SocketStream::Unix(_)) | (MigrationMode::Postcopy, _) => {
                 let downtime_begin = Instant::now();
-                if vm.get_state() != VmState::Paused {
-                    vm.pause()?;
-                }
+                Self::pause_for_migration(vm, vm_paused)?;
                 ctx.set_vm_paused(
                     downtime_begin,
                     // No memory was transferred
@@ -3125,12 +3136,18 @@ impl RequestHandler for Vmm {
 
     fn vm_info(&self) -> result::Result<VmInfoResponse, VmError> {
         // In case of a migration, we emit the old VM info, as the VM is
-        // immutable during a migration.
+        // immutable during a migration, except that the migration pauses it.
         if let VmOwnership::Migration {
-            vm_info_response, ..
+            vm_info_response,
+            migration_worker_handle,
+            ..
         } = &self.vm
         {
-            return Ok(vm_info_response.clone());
+            let mut vm_info = vm_info_response.clone();
+            if migration_worker_handle.vm_paused() {
+                vm_info.state = VmState::Paused;
+            }
+            return Ok(vm_info);
         }
 
         let vm_config = self.vm_config.as_ref().ok_or(VmError::VmNotCreated)?;

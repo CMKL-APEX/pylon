@@ -83,6 +83,7 @@ impl MigrationCancellation {
 pub(crate) struct MigrationWorkerHandle {
     handle: Option<JoinHandle<MigrationWorkerResult>>,
     cancellation: Arc<MigrationCancellation>,
+    vm_paused: Arc<AtomicBool>,
 }
 
 impl MigrationWorkerHandle {
@@ -97,6 +98,11 @@ impl MigrationWorkerHandle {
     /// Returns `false` if it is too late to cancel the migration.
     pub(crate) fn try_cancel_migration(&self) -> bool {
         self.cancellation.request()
+    }
+
+    /// Whether the migration has paused the VM.
+    pub(crate) fn vm_paused(&self) -> bool {
+        self.vm_paused.load(Ordering::Acquire)
     }
 }
 
@@ -125,6 +131,7 @@ pub(crate) struct MigrationWorker {
     seccomp_filters: MigrationSeccompFilters,
     vm_moved_to_destination: bool,
     cancellation: Arc<MigrationCancellation>,
+    vm_paused: Arc<AtomicBool>,
 }
 
 impl MigrationWorker {
@@ -153,6 +160,7 @@ impl MigrationWorker {
                     &self.seccomp_filters,
                     &mut self.vm_moved_to_destination,
                     &self.cancellation,
+                    &self.vm_paused,
                 )
             })
             .inspect(|_| {
@@ -191,6 +199,7 @@ impl MigrationWorker {
         seccomp_filters: MigrationSeccompFilters,
     ) -> Result<MigrationWorkerHandle, MigrationWorkerSpawnError> {
         let cancellation = Arc::new(MigrationCancellation::default());
+        let vm_paused = Arc::new(AtomicBool::new(false));
 
         let (vm_sender, vm_receiver) = mpsc::sync_channel(0);
         let worker = MigrationWorker {
@@ -201,6 +210,7 @@ impl MigrationWorker {
             seccomp_filters,
             vm_moved_to_destination: false,
             cancellation: Arc::clone(&cancellation),
+            vm_paused: Arc::clone(&vm_paused),
         };
 
         let inner_handle = match thread::Builder::new()
@@ -221,6 +231,7 @@ impl MigrationWorker {
         Ok(MigrationWorkerHandle {
             handle: Some(inner_handle),
             cancellation,
+            vm_paused,
         })
     }
 }
