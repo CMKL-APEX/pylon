@@ -1103,6 +1103,24 @@ impl PylonVmmState {
         Ok(())
     }
 
+    /// Clears what the old guest left in the state, which a reboot keeps. No vCPU thread runs
+    /// yet.
+    ///
+    /// The heartbeat must go, because it says that the guest has booted: with the old guest's,
+    /// vCPUs tagged `park_on_boot` parked before the new guest had brought them online, and it
+    /// booted without them. No new thread is parked either, and a wake left in an `EventFd`
+    /// would end its first park at once.
+    fn reset_for_reboot(&self) {
+        let telemetry = &self.shared_page().telemetry;
+        telemetry.runnable_threads.store(0, Ordering::Relaxed);
+        telemetry.guest_heartbeat.store(0, Ordering::Release);
+        for (vcpu, wake) in self.wake_eventfds.iter().enumerate() {
+            self.parked_in_kvm[vcpu].store(false, Ordering::Relaxed);
+            self.parked_in_vmm[vcpu].store(false, Ordering::Relaxed);
+            drain_eventfd(wake);
+        }
+    }
+
     /// Whether `vcpu_id` is parked inside KVM. Read for a snapshot, once the VM is paused.
     pub fn is_parked_in_kvm(&self, vcpu_id: u32) -> bool {
         self.parked_in_kvm
@@ -1402,6 +1420,17 @@ impl PylonVmmState {
 
         let revoke_requested = host.revoke_requested.load(Ordering::Acquire);
         let decision = if host.park_on_boot.load(Ordering::Acquire) != 0 && revoke_requested == 1 {
+            // `pylond` may ask before the guest has booted: after a reboot, it takes back the
+            // cores it gave the old guest's vCPUs.
+            if self
+                .shared_page()
+                .telemetry
+                .guest_heartbeat
+                .load(Ordering::Acquire)
+                == 0
+            {
+                return false;
+            }
             ParkDecision::Boot
         } else {
             park_decision(
@@ -1431,12 +1460,19 @@ impl PylonVmmState {
         if decision == ParkDecision::Boot {
             host.park_on_boot.store(0, Ordering::Release);
             slot.park_on_boot.store(0, Ordering::Release);
-        } else {
+        }
+        // `pylond` takes back the core of a vCPU that parked once its `yield_count` moves. Only
+        // after a reboot can a boot park give one back: the old guest's.
+        if decision != ParkDecision::Boot
+            || host.assigned_pcpu.load(Ordering::Acquire) != PCPU_UNASSIGNED
+        {
             let yields = host
                 .yield_count
                 .fetch_add(1, Ordering::Relaxed)
                 .wrapping_add(1);
             slot.yield_count.store(yields, Ordering::Relaxed);
+        }
+        if decision != ParkDecision::Boot {
             slot.last_yield_tsc
                 .store(read_host_tsc(), Ordering::Relaxed);
             if decision == ParkDecision::Forced {
@@ -2022,8 +2058,12 @@ pub fn configure_for_vm(
 
 /// Hook for `Vm::new` (`vmm/src/vm.rs`) for a VM that boots rather than being restored: its
 /// guest finds the shared page in `pylon-kick`'s BAR, so a fixed address left in the
-/// configuration no longer applies (`PylonConfig::gpa`).
+/// configuration no longer applies (`PylonConfig::gpa`). At a reboot, whose Pylon state stays, it
+/// also clears what the old guest left in it (`PylonVmmState::reset_for_reboot`).
 pub fn prepare_boot(config: &mut PylonConfig) {
+    if let Some(state) = global_state() {
+        state.reset_for_reboot();
+    }
     if let Some(gpa) = config.gpa.take() {
         info!("Pylon: the shared page moves from GPA {gpa:#x} to pylon-kick's BAR");
     }
@@ -2374,6 +2414,26 @@ mod tests {
         assert_ne!(id(), old);
     }
 
+    /// After a reboot, `pylond` must not take the old guest's heartbeat for the new guest's.
+    #[test]
+    fn test_reboot_clears_what_the_old_guest_left() {
+        let cfg = PylonConfig::parse("park=vmm").unwrap();
+        let state = PylonVmmState::new(&cfg, 1, 1).unwrap();
+        let telemetry = &state.shared_page().telemetry;
+        telemetry.guest_heartbeat.store(9, Ordering::Release);
+        telemetry.runnable_threads.store(3, Ordering::Release);
+        state.parked_in_kvm[0].store(true, Ordering::Relaxed);
+        state.parked_in_vmm[0].store(true, Ordering::Relaxed);
+        state.wake_eventfds[0].write(1).unwrap();
+        state.reset_for_reboot();
+        assert!(!state.is_parked_in_kvm(0));
+        assert!(!state.parked_in_vmm[0].load(Ordering::Relaxed));
+        state.wake_eventfds[0].write(1).unwrap();
+        assert_eq!(state.wake_eventfds[0].read().unwrap(), 1);
+        assert_eq!(telemetry.guest_heartbeat.load(Ordering::Acquire), 0);
+        assert_eq!(telemetry.runnable_threads.load(Ordering::Acquire), 0);
+    }
+
     /// A reboot keeps the VM's Pylon state; another configuration or vCPU count needs a new
     /// one (`configure_for_vm`).
     #[test]
@@ -2482,6 +2542,12 @@ mod tests {
         assert_eq!(slot0.park_on_boot.load(Ordering::Acquire), 0);
     }
 
+    /// As the guest agent does once the guest has booted.
+    fn report_heartbeat(state: &PylonVmmState) {
+        let telemetry = &state.shared_page().telemetry;
+        telemetry.guest_heartbeat.store(1, Ordering::Release);
+    }
+
     /// The initial park of a vCPU tagged `park_on_boot` happens when `pylond` asks for it, at
     /// once and whatever the revocation deadline says, and counts as neither a yield nor a
     /// forced park. Until then the vCPU is left alone.
@@ -2500,6 +2566,10 @@ mod tests {
 
         // Asked, with a deadline far in the future (a normal revocation would wait).
         request_park(&state, 1, u64::MAX);
+        // Not before the guest has booted.
+        assert!(!state.check_and_park_vcpu(1, || None, || false, |_| false));
+        assert_eq!(slot1.revoke_requested.load(Ordering::Acquire), 1);
+        report_heartbeat(&state);
         assert_eq!(
             park_with_timer_on_worker_and_wake(&state, 1, None),
             (true, 0)
@@ -2513,6 +2583,25 @@ mod tests {
         request_park(&state, 1, u64::MAX);
         assert!(!state.check_and_park_vcpu(1, || None, || false, |_| false));
         assert_eq!(slot1.revoke_requested.load(Ordering::Acquire), 1);
+    }
+
+    /// After a reboot, `pylond` still counts the old guest's cores as the new vCPUs'. A boot
+    /// park gives such a core back, which `pylond` sees by the `yield_count`.
+    #[test]
+    fn test_boot_park_gives_back_the_old_guests_core() {
+        let cfg = PylonConfig::parse("park=vmm,initial_active_vcpus=1").unwrap();
+        let state = PylonVmmState::new(&cfg, 2, 2).unwrap();
+        state.set_managed();
+        state.on_vcpu_thread_start(1, || None);
+        report_heartbeat(&state);
+        let host1 = state.host_slot(1).unwrap();
+        host1.assigned_pcpu.store(3, Ordering::Release);
+        request_park(&state, 1, 0);
+        assert_eq!(
+            park_with_timer_on_worker_and_wake(&state, 1, None),
+            (true, 0)
+        );
+        assert_eq!(host1.yield_count.load(Ordering::Acquire), 1);
     }
 
     #[test]
@@ -3327,6 +3416,7 @@ mod tests {
             .park_on_boot
             .store(1, Ordering::Release);
         slot0.park_on_boot.store(1, Ordering::Release);
+        report_heartbeat(&state);
         request_park(&state, 0, u64::MAX);
         assert!(state.check_and_park_vcpu(0, || None, || false, |_| true));
         assert_eq!(slot0.state.load(Ordering::Acquire), VCPU_STATE_PARKED);

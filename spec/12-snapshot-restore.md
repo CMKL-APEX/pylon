@@ -98,7 +98,9 @@ object with `PylonConfig`'s fields (`socket`, `gpa`,
 - `vm.create` over the API can then carry `pylon` too. That is a
   side effect, not a goal: it is tested only as far as a boot from it.
 - A reboot in the same process keeps the state, as today
-  (`registered`).
+  (`registered`). It clears what belongs to the old guest: its heartbeat
+  and runnable threads, which vCPUs are parked, and pending wakes. Each new
+  vCPU thread gets its own park bound timer (spec 08 §3.6).
 - **`gpa`** says where the page is (#59, spec 06 §4.2):
   - `null`, or no `gpa` field: in BAR2 of `pylon-kick`. Every VM that boots
     gets this, whatever its configuration says. It is always written out, as
