@@ -400,6 +400,7 @@ succeeds, the migration won't complete and the VM stays on the source.
 It fails with *It is too late to cancel the migration* once the source is about
 to hand the VM over. The source then waits for the destination's answer without
 a timeout, with its VM paused, because the destination may already run the VM.
+`ch-remote info` on the source reports the VM as `Paused` during that time.
 If the destination's VMM hangs at that point, kill it. This ends the migration,
 and with precopy or `memory_mode=memfds` the VM resumes on the source. Don't
 only cut the connection: the source's VM would resume while the destination may
