@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::ptr::{NonNull, null_mut};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering, fence};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use std::{fmt, io, mem, ptr, result};
 
@@ -451,8 +451,9 @@ pub struct PylonVmmState {
 /// Ends a park inside KVM that nothing else ends (`spec/08-park-in-kvm.md` §3.6).
 #[derive(Default)]
 struct ParkBound {
-    /// Interrupts the vCPU's `KVM_RUN`, created on its thread when it starts.
-    timer: OnceLock<ThreadTimer>,
+    /// Interrupts the vCPU's `KVM_RUN`, created on its thread when it starts. A reboot starts
+    /// a new thread, which needs its own.
+    timer: Mutex<Option<ThreadTimer>>,
     /// When the vCPU runs again, if `pylond` hasn't given it a core by then. Only the
     /// vCPU's own thread uses it.
     deadline: Mutex<Option<Instant>>,
@@ -512,6 +513,14 @@ impl ThreadTimer {
                 io::Error::last_os_error()
             );
         }
+    }
+}
+
+#[cfg(test)]
+impl ParkBound {
+    fn is_armed(&self) -> bool {
+        let timer = self.timer.lock().unwrap();
+        timer.as_ref().is_some_and(ThreadTimer::is_armed)
     }
 }
 
@@ -1265,7 +1274,9 @@ impl PylonVmmState {
         if self.park() == PylonPark::Kvm {
             match ThreadTimer::new() {
                 Ok(timer) => {
-                    let _ = self.park_bounds[vcpu_id as usize].timer.set(timer);
+                    let bound = &self.park_bounds[vcpu_id as usize];
+                    *bound.timer.lock().unwrap() = Some(timer);
+                    *bound.deadline.lock().unwrap() = None;
                 }
                 Err(e) => warn!("Pylon: no park bound for vCPU {vcpu_id}: {e}"),
             }
@@ -1500,7 +1511,8 @@ impl PylonVmmState {
     /// `PARK_IN_KVM_BOUND` on (`spec/08-park-in-kvm.md` §3.6).
     fn start_park_bound(&self, vcpu_id: u32) {
         let bound = &self.park_bounds[vcpu_id as usize];
-        let Some(timer) = bound.timer.get() else {
+        let timer = bound.timer.lock().unwrap();
+        let Some(timer) = timer.as_ref() else {
             return;
         };
         *bound.deadline.lock().unwrap() = Some(Instant::now() + PARK_IN_KVM_BOUND);
@@ -1515,7 +1527,7 @@ impl PylonVmmState {
             return false;
         }
         *deadline = None;
-        if let Some(timer) = bound.timer.get() {
+        if let Some(timer) = bound.timer.lock().unwrap().as_ref() {
             timer.set(Duration::ZERO);
         }
         true
@@ -1525,7 +1537,7 @@ impl PylonVmmState {
     fn stop_park_bound(&self, vcpu_id: u32) {
         let bound = &self.park_bounds[vcpu_id as usize];
         if bound.deadline.lock().unwrap().take().is_some()
-            && let Some(timer) = bound.timer.get()
+            && let Some(timer) = bound.timer.lock().unwrap().as_ref()
         {
             timer.set(Duration::ZERO);
         }
@@ -1573,7 +1585,7 @@ impl PylonVmmState {
             let _ = wake_evt.write(1);
         }
         for bound in &self.park_bounds {
-            if let Some(timer) = bound.timer.get() {
+            if let Some(timer) = bound.timer.lock().unwrap().as_ref() {
                 timer.set(Duration::ZERO);
             }
         }
@@ -2349,6 +2361,19 @@ mod tests {
         assert_eq!(cfg.gpa, None);
     }
 
+    /// A reboot's new vCPU thread gets its own timer: the old one signals a thread that is gone.
+    #[test]
+    fn test_reboot_renews_the_park_bound_timer() {
+        let state = running_vcpu0_state_parking_in_kvm();
+        let id = || {
+            let timer = state.park_bounds[0].timer.lock().unwrap();
+            timer.as_ref().unwrap().0 as usize
+        };
+        let old = id();
+        state.on_vcpu_thread_start(0, || None);
+        assert_ne!(id(), old);
+    }
+
     /// A reboot keeps the VM's Pylon state; another configuration or vCPU count needs a new
     /// one (`configure_for_vm`).
     #[test]
@@ -2926,12 +2951,7 @@ mod tests {
         ));
         assert_eq!(ops, [KvmParkOp::Run]);
         assert_eq!(slot0.state.load(Ordering::Acquire), VCPU_STATE_RUNNING);
-        assert!(
-            !state.park_bounds[0]
-                .timer
-                .get()
-                .is_some_and(ThreadTimer::is_armed)
-        );
+        assert!(!state.park_bounds[0].is_armed());
         assert!(state.all_vcpus_running());
     }
 
@@ -3246,9 +3266,9 @@ mod tests {
 
         // A forced park starts the bound.
         request_park(&state, 0, 0);
-        let timer = state.park_bounds[0].timer.get().unwrap();
+        let bound = &state.park_bounds[0];
         assert!(exit(&mut ops));
-        assert!(timer.is_armed());
+        assert!(bound.is_armed());
 
         // Before it passes, an exit changes nothing.
         assert!(!exit(&mut ops));
@@ -3257,11 +3277,11 @@ mod tests {
         // Once it has passed, the next exit makes the vCPU runnable and stops the timer. The
         // vCPU stays parked: it has no core.
         thread::sleep(PARK_IN_KVM_BOUND * 2);
-        assert!(timer.is_armed());
+        assert!(bound.is_armed());
         assert!(!exit(&mut ops));
         assert_eq!(ops, [KvmParkOp::Run]);
         assert_eq!(slot0.state.load(Ordering::Acquire), VCPU_STATE_PARKED);
-        assert!(!timer.is_armed());
+        assert!(!bound.is_armed());
 
         // The bound ends there: later exits leave the vCPU alone.
         thread::sleep(PARK_IN_KVM_BOUND * 2);
@@ -3310,7 +3330,7 @@ mod tests {
         request_park(&state, 0, u64::MAX);
         assert!(state.check_and_park_vcpu(0, || None, || false, |_| true));
         assert_eq!(slot0.state.load(Ordering::Acquire), VCPU_STATE_PARKED);
-        assert!(!state.park_bounds[0].timer.get().unwrap().is_armed());
+        assert!(!state.park_bounds[0].is_armed());
 
         thread::sleep(PARK_IN_KVM_BOUND * 2);
         let mut ops = Vec::new();
