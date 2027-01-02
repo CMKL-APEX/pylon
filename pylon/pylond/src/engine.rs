@@ -76,6 +76,13 @@ pub const WOKEN_DEMAND_US: u64 = 4_000;
 /// without one gets the same bound.
 pub const WOKEN_GRANT_HOLD_US: u64 = 50_000;
 
+/// How long a core stays wanted that a zero-core wakeup got for a VM that parks in the VMM. The
+/// guest has yet to handle the timer: taken back before, the vCPU parks with the timer still
+/// due, and the VM takes a core again at once, or with the timer fired but not armed again, and
+/// nothing asks for a core for the work it woke (#197). A report of the guest agent doesn't end
+/// this: the agent's own vCPU would park before the agent arms its next timer.
+pub const TIMER_GRANT_HOLD_US: u64 = 4_000;
+
 /// How long a VM must have held a core before a VM that only wants a spare core for a woken
 /// vCPU may take it (`spare_only`). Two idle VMs whose vCPUs wake for interrupts would otherwise
 /// trade a spare core each time one of them woke, as soon as the other's guest agent reported no
@@ -94,6 +101,13 @@ pub const FLOOR_PREEMPT_INTERVAL_US: u64 = 10_000;
 /// After this long, the core above the even split moves to the other VM, so the split rotates.
 /// Each move is a forced preemption, so at 10 ms the handoffs cost about 1% of the core.
 pub const SHARE_ROTATION_US: u64 = 10_000;
+
+/// How long a vCPU keeps its VM's core while another vCPU of the VM is parked, in a VM that parks
+/// in the VMM. `runnable_threads` counts the tasks queued on parked vCPUs too, so a VM can hold
+/// the cores it wants on vCPUs that are idle, or that spin on a lock a parked one holds. Nothing
+/// else would move them (#197). The two vCPUs trade caches and a forced preemption each time: at
+/// 10 ms, a VM with more busy vCPUs than cores lost over a quarter of its throughput.
+pub const VCPU_ROTATION_US: u64 = 100_000;
 
 /// Delay between polling sweeps in nanoseconds (~1000 cycles on a 3 GHz core). The engine turns it
 /// into counter ticks with the host rate, so it doesn't depend on the counter's frequency.
@@ -495,14 +509,17 @@ pub struct MatrixEngine {
     /// TSC of the revocation request that handed the core over, while `wake_pending_tsc` is
     /// set (0 if the core was idle).
     handoff_requested_tsc: [u64; MAX_PCPUS],
-    /// When the vCPU a core is assigned or being handed to was picked while woken (0 if it
-    /// wasn't), and the guest's `guest_heartbeat` then. The core stays wanted until the agent
-    /// reports again or `WOKEN_GRANT_HOLD_US` passes (`spec/08-park-in-kvm.md` §4.2). Read only
-    /// while the core is `Assigned` or `Revoking`.
+    /// When the vCPU a core is assigned or being handed to was picked while woken, or for a
+    /// zero-core wakeup of a VM that parks in the VMM (0 if neither), and the guest's
+    /// `guest_heartbeat` then. The core stays wanted for a while (`count_woken_grants`). Read
+    /// only while the core is `Assigned` or `Revoking`.
     woken_grant_tsc: [u64; MAX_PCPUS],
     woken_grant_heartbeat: [u64; MAX_PCPUS],
-    /// When each core was last assigned. Read only while it is `Assigned`.
+    /// When each core was last assigned to the VM that has it. Read only while it is `Assigned`.
     assigned_tsc: [u64; MAX_PCPUS],
+    /// When each core was last assigned to the vCPU that has it: later than `assigned_tsc` once
+    /// its VM rotated it (`VCPU_ROTATION_US`).
+    vcpu_assigned_tsc: [u64; MAX_PCPUS],
     /// When each vCPU (by VM index in the snapshot) that kept running after a handoff without park
     /// was last signalled (0 if not yet).
     orphan_signalled_tsc: [[u64; MAX_VCPUS]; MAX_TRACKED_VMS],
@@ -580,6 +597,7 @@ impl MatrixEngine {
             woken_grant_tsc: [0; MAX_PCPUS],
             woken_grant_heartbeat: [0; MAX_PCPUS],
             assigned_tsc: [0; MAX_PCPUS],
+            vcpu_assigned_tsc: [0; MAX_PCPUS],
             orphan_signalled_tsc: [[0; MAX_VCPUS]; MAX_TRACKED_VMS],
             orphan_signalled_seq: [[0; MAX_VCPUS]; MAX_TRACKED_VMS],
             vm_vcpus: Arc::new(VmVcpusTable::new_in_memory()),
@@ -1014,12 +1032,19 @@ impl MatrixEngine {
     }
 
     /// Selects a parked vCPU (`VCPU_STATE_PARKED`) for `vm`, checking `stranded_work_bitmap`
-    /// first via `trailing_zeros()` (`tzcnt`), then a vCPU whose timer is due at `now_tsc`
-    /// (`park_timer_deadline_tsc`), before scanning remaining vCPU slots.
+    /// first via `trailing_zeros()` (`tzcnt`).
+    ///
+    /// In a VM that parks in the VMM, the vCPU parked longest goes next, of those whose timer is
+    /// due at `now_tsc` (`park_timer_deadline_tsc`) if `due_timer_only`. Otherwise, one without
+    /// a due timer may go before one with: it may hold a lock the other spins on. In a VM that
+    /// parks in KVM, the lowest-numbered one goes, those with a due timer first.
     #[inline]
-    pub fn select_parked_vcpu(vm: &VmHandle, now_tsc: u64) -> Option<u8> {
+    pub fn select_parked_vcpu(vm: &VmHandle, now_tsc: u64, due_timer_only: bool) -> Option<u8> {
         if let Some(vcpu) = Self::take_stranded_vcpu(vm) {
             return Some(vcpu);
+        }
+        if !vm.wake_by_signal() {
+            return Self::longest_parked_vcpu(vm, now_tsc, due_timer_only);
         }
 
         let host_page = vm.host_page();
@@ -1036,6 +1061,30 @@ impl MatrixEngine {
             idx += 1;
         }
         first_parked
+    }
+
+    /// The free vCPU of `vm` parked longest, of those whose timer is due at `now_tsc` if
+    /// `due_timer_only`. Of two parked at the same time, one with a due timer goes first.
+    fn longest_parked_vcpu(vm: &VmHandle, now_tsc: u64, due_timer_only: bool) -> Option<u8> {
+        let host_page = vm.host_page();
+        let num_vcpus = (vm.num_vcpus() as usize).min(MAX_VCPUS);
+        let mut longest: Option<((u64, bool), u8)> = None;
+        let mut idx = 0usize;
+        while idx < num_vcpus {
+            let slot = &host_page.vcpus[idx];
+            let due = Self::park_timer_due(slot, now_tsc);
+            if Self::is_unassigned_parked(slot) && (due || !due_timer_only) {
+                // The guest can write this, which only reorders its own vCPUs.
+                let parked_at = vm.shared_page().vcpus[idx]
+                    .last_yield_tsc
+                    .load(Ordering::Relaxed);
+                if longest.is_none_or(|(best, _)| (parked_at, !due) < best) {
+                    longest = Some(((parked_at, !due), idx as u8));
+                }
+            }
+            idx += 1;
+        }
+        longest.map(|(_, vcpu)| vcpu)
     }
 
     /// Takes the lowest free parked vCPU of `vm` with guest tasks queued behind it
@@ -1186,7 +1235,12 @@ impl MatrixEngine {
         self.pcpu_owners.write_owner(pcpu, tid, flags);
         let _ = self.pcpu_owners.kick(pcpu);
         self.core_registration[pcpu] = vm.registration();
-        self.assigned_tsc[pcpu] = now_tsc;
+        let rotated = matches!(self.core_states[pcpu], CoreState::Revoking { donor_vm_id, .. }
+            if donor_vm_id == vm.vm_id());
+        if !rotated {
+            self.assigned_tsc[pcpu] = now_tsc;
+        }
+        self.vcpu_assigned_tsc[pcpu] = now_tsc;
         self.assigned_yield_count[pcpu] = host.yield_count.load(Ordering::Acquire);
         self.assigned_running[pcpu] = running;
         vm.set_assigned_pcpu(vcpu as usize, pcpu as u8);
@@ -1453,7 +1507,8 @@ impl MatrixEngine {
                 desired_cores
             };
             // A core given to a woken vCPU stays wanted until the guest agent reports again,
-            // or for `WOKEN_GRANT_HOLD_US`. Once it has the core, the vCPU no longer counts as
+            // or for `WOKEN_GRANT_HOLD_US`, and one that a VM parking in the VMM got for a timer
+            // for `TIMER_GRANT_HOLD_US`. Once it has the core, the vCPU no longer counts as
             // woken, and `runnable_threads` doesn't show its work before that report: without
             // this, the VM would want no core and give it back in the next sweep, before the
             // vCPU ran on it.
@@ -1895,6 +1950,7 @@ impl MatrixEngine {
             self.match_vm(vms, vm_count, order_idx, now_tsc);
         }
         self.match_due_park_timers(vms, vm_count, now_tsc);
+        self.rotate_vcpus(vms, vm_count, now_tsc);
     }
 
     /// Gives a spare core to each parked vCPU whose timer is due, in a VM that holds a core and
@@ -1945,19 +2001,18 @@ impl MatrixEngine {
             } else {
                 None
             };
-            let woken_pick = woken_vcpu.is_some();
-            let Some(recipient_vcpu) = unassigned
-                .or(stranded)
-                .or(woken_vcpu)
-                .or_else(|| Self::select_parked_vcpu(recipient_vm, now_tsc))
-            else {
+            let hold = woken_vcpu.is_some()
+                || (recipient_eval.zero_core_wakeup && !recipient_vm.wake_by_signal());
+            let Some(recipient_vcpu) = unassigned.or(stranded).or(woken_vcpu).or_else(|| {
+                Self::select_parked_vcpu(recipient_vm, now_tsc, recipient_eval.spare_only)
+            }) else {
                 break;
             };
 
             // 1. Fast Path: Check for an Idle physical core.
             if let Some(idle_pcpu) = self.find_idle_pcpu(recipient_eval.vm_id) {
                 self.assign_pcpu(idle_pcpu, recipient_vm, recipient_vcpu, now_tsc);
-                self.record_woken_grant(idle_pcpu, recipient_vm, woken_pick, now_tsc);
+                self.record_woken_grant(idle_pcpu, recipient_vm, hold, now_tsc);
                 self.eval_buf[order_idx].assigned_cores += 1;
                 continue;
             }
@@ -1992,43 +2047,14 @@ impl MatrixEngine {
                 recipient_vm.set_share_gain_tsc(now_tsc.max(1));
             }
 
-            let donor_eval = self.eval_buf[donor_eval_idx];
-            let donor_vm = &vms[donor_eval.vm_idx];
-            let deadline_tsc =
-                now_tsc.saturating_add(Self::us_to_cycles(self.revoke_grace_us, self.host_tsc_khz));
-
-            self.revoke_yield_count[donor_pcpu] = donor_vm.host_page().vcpus[donor_vcpu as usize]
-                .yield_count
-                .load(Ordering::Acquire);
-            donor_vm.request_park(donor_vcpu as usize, deadline_tsc);
-            // `scx_pylon` lets the donor park without a woken vCPU's turn cutting in. The
-            // handoff writes the recipient over it. The kick ends a woken vCPU's turn now:
-            // a donor preempted by one waited past the forced handoff (#54).
-            let (donor_tid, donor_flags) = self.pcpu_owners.read_owner(donor_pcpu);
-            self.pcpu_owners.write_owner(
+            let donor_vm = &vms[self.eval_buf[donor_eval_idx].vm_idx];
+            self.start_revocation(
                 donor_pcpu,
-                donor_tid,
-                donor_flags | PcpuOwnerFlags::REVOKING.bits(),
+                (donor_vm, donor_vcpu),
+                (recipient_vm, recipient_vcpu),
+                now_tsc,
             );
-            let _ = self.pcpu_owners.kick(donor_pcpu);
-            let _ = self.write_vm_fd(donor_vm, || donor_vm.kick_revoke_irqfd(donor_vcpu as usize));
-
-            self.core_states[donor_pcpu] = CoreState::Revoking {
-                donor_vm_id: donor_eval.vm_id,
-                donor_vcpu,
-                recipient_vm_id: recipient_eval.vm_id,
-                recipient_vcpu,
-                deadline_tsc,
-            };
-            self.recipient_registration[donor_pcpu] = recipient_vm.registration();
-            // Phase 2 ran before this revocation existed.
-            self.note_deadline(deadline_tsc, now_tsc);
-            self.revoke_requested_tsc[donor_pcpu] = now_tsc;
-            self.revoke_signalled_tsc[donor_pcpu] = 0;
-            self.revoke_first_signal_tsc[donor_pcpu] = 0;
-            self.record_woken_grant(donor_pcpu, recipient_vm, woken_pick, now_tsc);
-            // Reserve the recipient vCPU so later matches don't pick it for another core.
-            recipient_vm.set_assigned_pcpu(recipient_vcpu as usize, donor_pcpu as u8);
+            self.record_woken_grant(donor_pcpu, recipient_vm, hold, now_tsc);
             self.eval_buf[donor_eval_idx].assigned_cores = self.eval_buf[donor_eval_idx]
                 .assigned_cores
                 .saturating_sub(1);
@@ -2036,9 +2062,105 @@ impl MatrixEngine {
         }
     }
 
-    /// Records whether `pcpu` goes to a vCPU of `vm` that was woken when it was picked.
-    fn record_woken_grant(&mut self, pcpu: usize, vm: &VmHandle, woken: bool, now_tsc: u64) {
-        self.woken_grant_tsc[pcpu] = if woken { now_tsc.max(1) } else { 0 };
+    /// Asks the donor vCPU to park so that `pcpu` can go to the recipient vCPU.
+    fn start_revocation(
+        &mut self,
+        pcpu: usize,
+        (donor_vm, donor_vcpu): (&VmHandle, u8),
+        (recipient_vm, recipient_vcpu): (&VmHandle, u8),
+        now_tsc: u64,
+    ) {
+        let deadline_tsc =
+            now_tsc.saturating_add(Self::us_to_cycles(self.revoke_grace_us, self.host_tsc_khz));
+
+        self.revoke_yield_count[pcpu] = donor_vm.host_page().vcpus[donor_vcpu as usize]
+            .yield_count
+            .load(Ordering::Acquire);
+        donor_vm.request_park(donor_vcpu as usize, deadline_tsc);
+        // `scx_pylon` lets the donor park without a woken vCPU's turn cutting in. The
+        // handoff writes the recipient over it. The kick ends a woken vCPU's turn now:
+        // a donor preempted by one waited past the forced handoff (#54).
+        let (donor_tid, donor_flags) = self.pcpu_owners.read_owner(pcpu);
+        self.pcpu_owners.write_owner(
+            pcpu,
+            donor_tid,
+            donor_flags | PcpuOwnerFlags::REVOKING.bits(),
+        );
+        let _ = self.pcpu_owners.kick(pcpu);
+        let _ = self.write_vm_fd(donor_vm, || donor_vm.kick_revoke_irqfd(donor_vcpu as usize));
+
+        self.core_states[pcpu] = CoreState::Revoking {
+            donor_vm_id: donor_vm.vm_id(),
+            donor_vcpu,
+            recipient_vm_id: recipient_vm.vm_id(),
+            recipient_vcpu,
+            deadline_tsc,
+        };
+        self.recipient_registration[pcpu] = recipient_vm.registration();
+        // Phase 2 ran before this revocation existed.
+        self.note_deadline(deadline_tsc, now_tsc);
+        self.revoke_requested_tsc[pcpu] = now_tsc;
+        self.revoke_signalled_tsc[pcpu] = 0;
+        self.revoke_first_signal_tsc[pcpu] = 0;
+        // Reserve the recipient vCPU so later matches don't pick it for another core.
+        recipient_vm.set_assigned_pcpu(recipient_vcpu as usize, pcpu as u8);
+    }
+
+    /// Moves a core of each VM that parks in the VMM from the vCPU that has had one longest, once
+    /// that is `VCPU_ROTATION_US`, to the vCPU parked longest. One core of a VM moves at a time.
+    fn rotate_vcpus(&mut self, vms: &[VmHandle], vm_count: usize, now_tsc: u64) {
+        let rotation = Self::us_to_cycles(VCPU_ROTATION_US, self.host_tsc_khz);
+        for order_idx in 0..vm_count {
+            let eval = self.eval_buf[order_idx];
+            let vm = &vms[eval.vm_idx];
+            if vm.wake_by_signal() || eval.assigned_cores == 0 || eval.incoming_cores > 0 {
+                continue;
+            }
+            let Some((pcpu, donor_vcpu)) = self.longest_assigned_vcpu(vm) else {
+                continue;
+            };
+            let Some(recipient_vcpu) = Self::longest_parked_vcpu(vm, now_tsc, false) else {
+                continue;
+            };
+            let rotate_at = self.vcpu_assigned_tsc[pcpu].saturating_add(rotation);
+            if now_tsc < rotate_at {
+                self.note_deadline(rotate_at, now_tsc);
+                continue;
+            }
+            self.start_revocation(pcpu, (vm, donor_vcpu), (vm, recipient_vcpu), now_tsc);
+            self.record_woken_grant(pcpu, vm, false, now_tsc);
+            self.eval_buf[order_idx].assigned_cores -= 1;
+            self.eval_buf[order_idx].incoming_cores += 1;
+        }
+    }
+
+    /// The running vCPU of `vm` that has had its core longest, and that core. A `PARKED` one
+    /// hasn't woken yet, or has given the core back (see `select_donor_pcpu`).
+    fn longest_assigned_vcpu(&self, vm: &VmHandle) -> Option<(usize, u8)> {
+        let mut longest: Option<(u64, usize, u8)> = None;
+        let mut pcpu = 0usize;
+        while pcpu < MAX_PCPUS {
+            if self.managed_pcpus[pcpu]
+                && let CoreState::Assigned { vm_id, vcpu } = self.core_states[pcpu]
+                && vm_id == vm.vm_id()
+                && vm.host_page().vcpus[vcpu as usize]
+                    .state
+                    .load(Ordering::Acquire)
+                    != VCPU_STATE_PARKED
+            {
+                let since = self.vcpu_assigned_tsc[pcpu];
+                if longest.is_none_or(|(longest_since, ..)| since < longest_since) {
+                    longest = Some((since, pcpu, vcpu));
+                }
+            }
+            pcpu += 1;
+        }
+        longest.map(|(_, pcpu, vcpu)| (pcpu, vcpu))
+    }
+
+    /// Records whether `vm` is to keep `pcpu` for a while (`count_woken_grants`).
+    fn record_woken_grant(&mut self, pcpu: usize, vm: &VmHandle, hold: bool, now_tsc: u64) {
+        self.woken_grant_tsc[pcpu] = if hold { now_tsc.max(1) } else { 0 };
         self.woken_grant_heartbeat[pcpu] = vm
             .shared_page()
             .telemetry
@@ -2047,7 +2169,9 @@ impl MatrixEngine {
     }
 
     /// How many cores `vm` has or is getting for a vCPU that was woken when it was picked, while
-    /// the guest agent hasn't reported since and `WOKEN_GRANT_HOLD_US` hasn't passed.
+    /// the guest agent hasn't reported since and `WOKEN_GRANT_HOLD_US` hasn't passed. For a VM
+    /// that parks in the VMM: how many it got for zero-core wakeups less than
+    /// `TIMER_GRANT_HOLD_US` ago.
     fn count_woken_grants(&mut self, vm: &VmHandle, now_tsc: u64) -> u32 {
         let vm_id = vm.vm_id();
         let heartbeat = vm
@@ -2055,7 +2179,13 @@ impl MatrixEngine {
             .telemetry
             .guest_heartbeat
             .load(Ordering::Acquire);
-        let hold = Self::us_to_cycles(WOKEN_GRANT_HOLD_US, self.host_tsc_khz);
+        let until_report = vm.wake_by_signal();
+        let hold_us = if until_report {
+            WOKEN_GRANT_HOLD_US
+        } else {
+            TIMER_GRANT_HOLD_US
+        };
+        let hold = Self::us_to_cycles(hold_us, self.host_tsc_khz);
         let mut count = 0u32;
         let mut expires = u64::MAX;
         let mut pcpu = 0usize;
@@ -2063,7 +2193,7 @@ impl MatrixEngine {
             let granted = self.woken_grant_tsc[pcpu];
             if self.managed_pcpus[pcpu]
                 && granted != 0
-                && self.woken_grant_heartbeat[pcpu] == heartbeat
+                && (!until_report || self.woken_grant_heartbeat[pcpu] == heartbeat)
                 && now_tsc.saturating_sub(granted) < hold
             {
                 let owner = match self.core_states[pcpu] {

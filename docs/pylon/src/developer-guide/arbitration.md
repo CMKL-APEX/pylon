@@ -153,6 +153,15 @@ woken once it has its core, and `runnable_threads` shows its work only
 from the agent's next report: its VM would otherwise give the core back
 in the next sweep, before the vCPU ran on it.
 
+A VM that parks in the VMM keeps a core it got for a zero-core wakeup
+in the same way, but for `TIMER_GRANT_HOLD_US` (4 ms), whatever its agent
+reports. Before, a busy VM took the core back before the guest had
+handled the timer ([#197](https://github.com/CMKL-APEX/pylon/issues/197)).
+If the timer was still due, the two VMs traded the core nonstop. If it
+had fired but the guest hadn't armed the next one, nothing asked for a
+core for that vCPU again. A report doesn't end the hold, because the
+agent's own vCPU would then park before the agent armed its next timer.
+
 **Urgency** orders VMs in phase 3. `head_wait` is `now_tsc -
 head_wait_tsc` (0 if the guest reports no waiting thread), or the
 longest wake if that is longer:
@@ -244,9 +253,11 @@ that order, while it needs more cores (desired minus committed):
    `stranded_work_bitmap` whose
    vCPU is free (clearing that bit): the guest tasks queued on it can't
    run until it has a core. Else the longest-woken free vCPU: it is
-   already running, so it needs no wake-up. Else the lowest-numbered
-   free vCPU whose parked timer is due, else the lowest-numbered free
-   vCPU. A vCPU is *free* when it is
+   already running, so it needs no wake-up. Else, in a VM that parks in the VMM,
+   the free vCPU parked longest, whether or not its timer is due: it may
+   hold a lock that another one spins on. In a VM that parks inside KVM,
+   the lowest-numbered free vCPU whose parked timer is due, else the
+   lowest-numbered free vCPU. A vCPU is *free* when it is
    `PARKED` and its `assigned_pcpu` is unassigned; a vCPU with a CPU on
    its way is still `PARKED` but already assigned or reserved. If the VM
    has no free vCPU, move on to the next VM.
@@ -265,7 +276,17 @@ whose `park_timer_deadline_tsc` has passed gets one more core, within
 Without this, such tasks never woke, even with idle CPUs
 ([#195](https://github.com/CMKL-APEX/pylon/issues/195)). The timers don't
 count in the VM's desired cores, so other VMs can still take the cores
-it doesn't use. With no spare core, the timer waits.
+it doesn't use. With no spare core, the timer waits for the rotation.
+
+**Rotation.** Last, in a VM that parks in the VMM, a vCPU that has had
+its core for `VCPU_ROTATION_US` (100 ms) gives it to the free vCPU parked
+longest, one core of the VM at a time. `runnable_threads` also counts the
+tasks queued on parked vCPUs, so a VM can hold as many cores as it wants
+on vCPUs that are idle, or that spin on a lock a parked one holds. Nothing
+else would move those cores ([#197](https://github.com/CMKL-APEX/pylon/issues/197)).
+The handoff is an ordinary revocation with the same VM on both sides, and
+the VM's tenure of the core (`SPARE_CORE_TENURE_US`) goes on. A VM with
+one busy task loses time to it, because its idle vCPUs get turns too.
 
 ### Donor selection
 
