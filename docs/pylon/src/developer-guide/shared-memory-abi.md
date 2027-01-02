@@ -105,7 +105,7 @@ copies for the guest.
 | `revoke_requested` | `pylond` sets it; the VMM clears it when it parks the vCPU. |
 | `yield_count`, `last_yield_tsc`, `forced_preempt_count` | The VMM, when it parks the vCPU. |
 | `assigned_pcpu`, `revoke_deadline_tsc` | `pylond`. The VMM initializes `assigned_pcpu` to `PCPU_UNASSIGNED`. |
-| `park_on_boot` | The VMM sets and clears it. `pylond` reads it: it asks the VMM to park a tagged vCPU (it sets `revoke_requested`) once `guest_heartbeat` is non-zero. |
+| `park_on_boot` | The VMM sets and clears it. `pylond` reads it: it asks the VMM to park a tagged vCPU (it sets `revoke_requested`) once `guest_heartbeat` is non-zero. The VMM doesn't park one before that either, and clears the heartbeat at a reboot. |
 | `host_tid`, `guest_tsc_offset`, `park_timer_deadline_tsc` | The VMM. |
 | Telemetry | The guest: `pylon-guest-agent` writes `runnable_threads`, `head_wait_tsc` and `guest_heartbeat`, and nothing else; `pv-pylon` writes `stranded_work_bitmap`. |
 
