@@ -1310,7 +1310,9 @@ impl PylonVmmState {
     ///
     /// Before parking, publishes the guest's armed TSC-deadline timer (`read_guest_timer`, in
     /// guest TSC) as `park_timer_deadline_tsc` in host TSC, so `pylond` can give the vCPU a
-    /// core back when the timer is due: a parked vCPU's timer interrupt can't fire.
+    /// core back when the timer is due: a parked vCPU's timer interrupt can't fire. A timer
+    /// that fired but that the guest hasn't re-armed (`KvmParkOp::AwaitsTimerRearm`) is
+    /// published as due now.
     ///
     /// With `park=kvm`, the vCPU parks inside KVM instead (`spec/08-park-in-kvm.md`):
     /// `vcpu_op` sets it halted and this returns at once, so the run loop's next `KVM_RUN`
@@ -1430,10 +1432,16 @@ impl PylonVmmState {
                 slot.forced_preempt_count.fetch_add(1, Ordering::Relaxed);
             }
         }
-        let timer = guest_timer_to_host(
-            read_guest_timer(),
-            slot.guest_tsc_offset.load(Ordering::Relaxed),
-        );
+        let guest_timer = read_guest_timer();
+        let timer = if guest_timer == Some(0)
+            && decision != ParkDecision::Boot
+            && self.park() == PylonPark::Vmm
+            && vcpu_op(KvmParkOp::AwaitsTimerRearm)
+        {
+            read_host_tsc()
+        } else {
+            guest_timer_to_host(guest_timer, slot.guest_tsc_offset.load(Ordering::Relaxed))
+        };
         host.park_timer_deadline_tsc.store(timer, Ordering::Relaxed);
         slot.park_timer_deadline_tsc.store(timer, Ordering::Relaxed);
         host.state.store(VCPU_STATE_PARKED, Ordering::Release);
@@ -1572,7 +1580,7 @@ impl PylonVmmState {
     }
 }
 
-/// What `check_and_park_vcpu` asks of the vCPU when it parks inside KVM
+/// What `check_and_park_vcpu` asks of the vCPU when it parks, mostly inside KVM
 /// (`spec/08-park-in-kvm.md`). The caller runs it with the vCPU locked and returns whether it
 /// succeeded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1585,6 +1593,43 @@ pub enum KvmParkOp {
     Halt,
     /// Make the vCPU runnable again.
     Run,
+    /// Whether the guest still has to handle a timer that fired (`awaits_timer_rearm` on x86_64,
+    /// `vtimer_awaits_rearm` on aarch64). Only asked for a park in the VMM.
+    AwaitsTimerRearm,
+}
+
+/// Whether a vCPU whose `IA32_TSC_DEADLINE` reads 0 still has to run to handle its timer and
+/// arm the next one. KVM clears the MSR when it injects the timer interrupt, so 0 doesn't mean
+/// that the guest needs no timer.
+///
+/// The interrupt may be in neither the IRR nor the ISR by then: Linux sends the EOI before it
+/// arms the next timer. So a runnable vCPU always counts. A halted one only counts with the
+/// interrupt in the IRR: otherwise it waits for something else. `pylond`'s kick wakes a vCPU
+/// that halted with interrupts enabled before it parks, so a halted one waits with them
+/// disabled, as Linux does for a contended spinlock. The vCPU that holds the lock publishes its
+/// own timer.
+#[cfg(all(target_arch = "x86_64", feature = "kvm"))]
+fn awaits_timer_rearm(mp_state: u32, lapic_reg: impl Fn(usize) -> u32) -> bool {
+    use hypervisor::kvm::kvm_bindings::{KVM_MP_STATE_HALTED, KVM_MP_STATE_RUNNABLE};
+
+    const APIC_IRR: usize = 0x200;
+    const APIC_LVTT: usize = 0x320;
+    const LVT_MASKED: u32 = 1 << 16;
+    const LVT_TIMER_MODE_MASK: u32 = 0b11 << 17;
+    const LVT_TIMER_TSC_DEADLINE: u32 = 0b10 << 17;
+
+    let lvtt = lapic_reg(APIC_LVTT);
+    if lvtt & (LVT_MASKED | LVT_TIMER_MODE_MASK) != LVT_TIMER_TSC_DEADLINE {
+        return false;
+    }
+    let vector = lvtt & 0xff;
+    match mp_state {
+        KVM_MP_STATE_RUNNABLE => true,
+        KVM_MP_STATE_HALTED => {
+            lapic_reg(APIC_IRR + 0x10 * (vector / 32) as usize) & (1 << (vector % 32)) != 0
+        }
+        _ => false,
+    }
 }
 
 /// Runs `op` on `vcpu` (see `KvmParkOp`). Only KVM has the states it needs.
@@ -1615,6 +1660,19 @@ pub fn kvm_park_op(vcpu: &dyn Vcpu, op: KvmParkOp) -> bool {
             KvmParkOp::Run => vcpu
                 .set_mp_state(mp_state(kvm_bindings::KVM_MP_STATE_RUNNABLE))
                 .is_ok(),
+            #[cfg(target_arch = "x86_64")]
+            KvmParkOp::AwaitsTimerRearm => match (vcpu.get_mp_state(), vcpu.get_lapic()) {
+                (Ok(MpState::Kvm(state)), Ok(lapic)) => {
+                    awaits_timer_rearm(state.mp_state, |reg| lapic.get_klapic_reg(reg))
+                }
+                _ => false,
+            },
+            #[cfg(target_arch = "aarch64")]
+            KvmParkOp::AwaitsTimerRearm => vcpu
+                .get_vtimer()
+                .is_ok_and(|(ctl, _)| vtimer_awaits_rearm(ctl)),
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+            KvmParkOp::AwaitsTimerRearm => false,
         }
     }
     #[cfg(not(feature = "kvm"))]
@@ -1785,6 +1843,18 @@ fn vtimer_deadline(ctl: u64, cval: u64) -> u64 {
     } else {
         0
     }
+}
+
+/// Whether the virtual timer fired and the guest still has to arm the next one, from
+/// `CNTV_CTL_EL0`. Linux's interrupt handler sets `IMASK` and leaves `ENABLE` set until it arms
+/// the next timer; it clears `ENABLE` when it needs none.
+#[cfg(any(all(target_arch = "aarch64", feature = "kvm"), test))]
+fn vtimer_awaits_rearm(ctl: u64) -> bool {
+    const ENABLE: u64 = 1 << 0;
+    const IMASK: u64 = 1 << 1;
+    const ISTATUS: u64 = 1 << 2;
+    const FIRED: u64 = ENABLE | IMASK | ISTATUS;
+    ctl & FIRED == FIRED
 }
 
 /// Reads the guest's armed virtual timer (0 if none), for `PylonVmmState::check_and_park_vcpu`.
@@ -2637,6 +2707,93 @@ mod tests {
         assert_eq!(slot0.yield_count.load(Ordering::Relaxed), 1);
     }
 
+    /// A timer that fired is published as due, so `pylond` gives the vCPU a core to handle it.
+    #[test]
+    fn test_fired_timer_is_published_as_due() {
+        for awaits_rearm in [true, false] {
+            let state = running_vcpu0_state();
+            request_park(&state, 0, 0);
+            let before = read_host_tsc();
+            let mut ops = Vec::new();
+            // `interrupted` ends the park at once, with the vCPU still parked.
+            assert!(state.check_and_park_vcpu(
+                0,
+                || Some(0),
+                || true,
+                |op| {
+                    ops.push(op);
+                    awaits_rearm
+                }
+            ));
+            assert_eq!(ops, [KvmParkOp::AwaitsTimerRearm]);
+            let timer = state
+                .vcpu_slot(0)
+                .unwrap()
+                .park_timer_deadline_tsc
+                .load(Ordering::Acquire);
+            if awaits_rearm {
+                assert!((before..=read_host_tsc()).contains(&timer));
+            } else {
+                assert_eq!(timer, 0);
+            }
+        }
+    }
+
+    /// Inside KVM, where KVM fires the timer, the vCPU isn't asked about it.
+    #[test]
+    fn test_fired_timer_is_ignored_when_parking_in_kvm() {
+        let state = running_vcpu0_state_parking_in_kvm();
+        let mut ops = Vec::new();
+        request_park(&state, 0, 0);
+        assert!(state.check_and_park_vcpu(
+            0,
+            || Some(0),
+            || false,
+            |op| {
+                ops.push(op);
+                true
+            }
+        ));
+        assert_eq!(ops, [KvmParkOp::InterruptsEnabled, KvmParkOp::Halt]);
+        let slot0 = state.vcpu_slot(0).unwrap();
+        assert_eq!(slot0.park_timer_deadline_tsc.load(Ordering::Acquire), 0);
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "kvm"))]
+    #[test]
+    fn test_awaits_timer_rearm() {
+        use hypervisor::kvm::kvm_bindings::{
+            KVM_MP_STATE_HALTED, KVM_MP_STATE_RUNNABLE, KVM_MP_STATE_UNINITIALIZED,
+        };
+
+        const TSC_DEADLINE: u32 = 0b10 << 17;
+        const ONE_SHOT: u32 = 0;
+        const MASKED: u32 = 1 << 16;
+        // Vector 0xec is bit 12 of the IRR's last register.
+        let awaits = |mp_state, lvtt: u32, irr: u32| {
+            awaits_timer_rearm(mp_state, |reg| match reg {
+                0x320 => lvtt | 0xec,
+                0x270 => irr,
+                // A pending `pylond` kick.
+                0x210 => 1 << 1,
+                _ => 0,
+            })
+        };
+
+        assert!(awaits(KVM_MP_STATE_RUNNABLE, TSC_DEADLINE, 1 << 12));
+        assert!(awaits(KVM_MP_STATE_RUNNABLE, TSC_DEADLINE, 0));
+        assert!(awaits(KVM_MP_STATE_HALTED, TSC_DEADLINE, 1 << 12));
+        assert!(!awaits(KVM_MP_STATE_HALTED, TSC_DEADLINE, 0));
+        assert!(!awaits(KVM_MP_STATE_HALTED, TSC_DEADLINE, 1 << 13));
+        assert!(!awaits(KVM_MP_STATE_UNINITIALIZED, TSC_DEADLINE, 1 << 12));
+        assert!(!awaits(KVM_MP_STATE_RUNNABLE, ONE_SHOT, 1 << 12));
+        assert!(!awaits(
+            KVM_MP_STATE_RUNNABLE,
+            TSC_DEADLINE | MASKED,
+            1 << 12
+        ));
+    }
+
     /// Without `pylond`, nothing parks: neither a guest request, which is undone, nor a
     /// revocation (`spec/10-pylond-restart.md` §3.2).
     #[test]
@@ -3313,6 +3470,18 @@ mod tests {
         assert_eq!(vtimer_deadline(0b010, 777), 0);
         // The guest's compare value is 0 when the timer is armed for the epoch.
         assert_eq!(vtimer_deadline(0b001, 0), 0);
+    }
+
+    #[test]
+    fn test_vtimer_awaits_rearm_only_when_fired_and_masked() {
+        assert!(vtimer_awaits_rearm(0b111));
+        // Armed, whether or not it is due: `vtimer_deadline` publishes it.
+        assert!(!vtimer_awaits_rearm(0b001));
+        assert!(!vtimer_awaits_rearm(0b101));
+        // Masked before it fired, or disabled.
+        assert!(!vtimer_awaits_rearm(0b011));
+        assert!(!vtimer_awaits_rearm(0b110));
+        assert!(!vtimer_awaits_rearm(0b000));
     }
 
     /// Accepts one registration on `listener`, answers it with `reply`, and returns the request,

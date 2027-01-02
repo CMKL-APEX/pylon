@@ -123,6 +123,8 @@ mod kvm {
     pub(super) const KVM_CREATE_DEVICE: u64 = 0xc00c_aee0;
     pub(super) const KVM_GET_REG_LIST: u64 = 0xc008_aeb0;
     #[cfg(target_arch = "x86_64")]
+    pub(super) const KVM_GET_LAPIC: u64 = 0x8400_ae8e;
+    #[cfg(target_arch = "x86_64")]
     pub(super) const KVM_GET_MSRS: u64 = 0xc008_ae88;
     pub(super) const KVM_MEMORY_ENCRYPT_OP: u64 = 0xc008_aeba;
     pub(super) const KVM_NMI: u64 = 0xae9a;
@@ -481,7 +483,6 @@ fn create_vmm_ioctl_seccomp_rule_kvm() -> Result<Vec<SeccompRule>, BackendError>
     const KVM_GET_CLOCK: u64 = 0x8030_ae7c;
     const KVM_GET_CPUID2: u64 = 0xc008_ae91;
     const KVM_GET_FPU: u64 = 0x81a0_ae8c;
-    const KVM_GET_LAPIC: u64 = 0x8400_ae8e;
     const KVM_GET_MSR_INDEX_LIST: u64 = 0xc004_ae02;
     const KVM_GET_MSR_FEATURE_INDEX_LIST: u64 = 0xc004_ae0a;
     const KVM_GET_SREGS: u64 = 0x8138_ae83;
@@ -914,6 +915,11 @@ fn create_vcpu_ioctl_seccomp_rule_kvm() -> Result<Vec<SeccompRule>, BackendError
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_SET_MP_STATE)?],
         #[cfg(target_arch = "x86_64")]
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_GET_REGS)?],
+        // Before a park in the VMM, an x86_64 vCPU thread checks for a timer that fired.
+        #[cfg(target_arch = "x86_64")]
+        and![Cond::new(1, ArgLen::Dword, Eq, KVM_GET_LAPIC)?],
+        #[cfg(target_arch = "x86_64")]
+        and![Cond::new(1, ArgLen::Dword, Eq, KVM_GET_MP_STATE)?],
         // On aarch64 it reads the guest counter and virtual timer registers.
         #[cfg(target_arch = "aarch64")]
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_GET_ONE_REG)?],
