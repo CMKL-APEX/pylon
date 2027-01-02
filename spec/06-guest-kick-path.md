@@ -73,7 +73,7 @@ component that doesn't recognise it must stay telemetry-only.
 | `forced_preempt_count` | VMM (increments it when it force-parks, §4.4) | Moves from `pylond` to the VMM, because the VMM is the only party that knows a forced park actually happened. |
 | `host_tid` | VMM | Unchanged. |
 | `last_yield_tsc`, `yield_count` | VMM | Written when the VMM parks the vCPU (cooperative or forced). |
-| `park_timer_deadline_tsc` | VMM | The guest's armed TSC-deadline timer, in host TSC, written before `PARKED` and cleared on wake (K1). With `park=vmm` on x86_64, a timer that fired but that the guest hasn't re-armed counts as due at the park: KVM clears `IA32_TSC_DEADLINE` when it injects the interrupt. Uses the former `_reserved_guest`. |
+| `park_timer_deadline_tsc` | VMM | The guest's armed TSC-deadline timer, in host TSC, written before `PARKED` and cleared on wake (K1). With `park=vmm`, a timer that fired but that the guest hasn't re-armed counts as due at the park: on x86_64, KVM clears `IA32_TSC_DEADLINE` when it injects the interrupt, and on aarch64, Linux masks the timer until it arms the next one. Uses the former `_reserved_guest`. |
 | `guest_tsc_offset` | VMM | Guest TSC minus host TSC, measured before the vCPU first runs (K3). Uses the former `_reserved_host`. |
 
 `VCPU_STATE_WAKING` is no longer written by `pylond`. The VMM may write it

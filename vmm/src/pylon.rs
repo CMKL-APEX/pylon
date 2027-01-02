@@ -1593,8 +1593,8 @@ pub enum KvmParkOp {
     Halt,
     /// Make the vCPU runnable again.
     Run,
-    /// Whether the guest still has to handle a timer that fired (`awaits_timer_rearm`). Only
-    /// asked for a park in the VMM, and only x86_64 loses the deadline when the timer fires.
+    /// Whether the guest still has to handle a timer that fired (`awaits_timer_rearm` on x86_64,
+    /// `vtimer_awaits_rearm` on aarch64). Only asked for a park in the VMM.
     AwaitsTimerRearm,
 }
 
@@ -1667,7 +1667,11 @@ pub fn kvm_park_op(vcpu: &dyn Vcpu, op: KvmParkOp) -> bool {
                 }
                 _ => false,
             },
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(target_arch = "aarch64")]
+            KvmParkOp::AwaitsTimerRearm => vcpu
+                .get_vtimer()
+                .is_ok_and(|(ctl, _)| vtimer_awaits_rearm(ctl)),
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             KvmParkOp::AwaitsTimerRearm => false,
         }
     }
@@ -1839,6 +1843,18 @@ fn vtimer_deadline(ctl: u64, cval: u64) -> u64 {
     } else {
         0
     }
+}
+
+/// Whether the virtual timer fired and the guest still has to arm the next one, from
+/// `CNTV_CTL_EL0`. Linux's interrupt handler sets `IMASK` and leaves `ENABLE` set until it arms
+/// the next timer; it clears `ENABLE` when it needs none.
+#[cfg(any(all(target_arch = "aarch64", feature = "kvm"), test))]
+fn vtimer_awaits_rearm(ctl: u64) -> bool {
+    const ENABLE: u64 = 1 << 0;
+    const IMASK: u64 = 1 << 1;
+    const ISTATUS: u64 = 1 << 2;
+    const FIRED: u64 = ENABLE | IMASK | ISTATUS;
+    ctl & FIRED == FIRED
 }
 
 /// Reads the guest's armed virtual timer (0 if none), for `PylonVmmState::check_and_park_vcpu`.
@@ -3454,6 +3470,18 @@ mod tests {
         assert_eq!(vtimer_deadline(0b010, 777), 0);
         // The guest's compare value is 0 when the timer is armed for the epoch.
         assert_eq!(vtimer_deadline(0b001, 0), 0);
+    }
+
+    #[test]
+    fn test_vtimer_awaits_rearm_only_when_fired_and_masked() {
+        assert!(vtimer_awaits_rearm(0b111));
+        // Armed, whether or not it is due: `vtimer_deadline` publishes it.
+        assert!(!vtimer_awaits_rearm(0b001));
+        assert!(!vtimer_awaits_rearm(0b101));
+        // Masked before it fired, or disabled.
+        assert!(!vtimer_awaits_rearm(0b011));
+        assert!(!vtimer_awaits_rearm(0b110));
+        assert!(!vtimer_awaits_rearm(0b000));
     }
 
     /// Accepts one registration on `listener`, answers it with `reply`, and returns the request,
