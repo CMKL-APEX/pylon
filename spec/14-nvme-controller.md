@@ -1,7 +1,8 @@
 # Specification 14: NVMe Controller
 
 > **Status:** `DRAFT`. Nothing is built, and nothing here was tried with a
-> guest. §7 lists what has to be shown first and §8 the steps. For
+> guest. The trial of step N1 is done: its results are in §7. §7 lists what
+> has to be shown first and §8 the steps. For
 > glidex's NVMe disks (glidex `spec/40-nvme-disks.md`, milestones NV1 and
 > NV2).
 
@@ -150,7 +151,7 @@ image locks, and `sync_metadata` on a pause.
 
 PRPs may start anywhere on a 4-byte boundary, where a virtio request's
 buffers are usually whole sectors. What the block layer does with such a
-buffer under direct I/O is V3.
+buffer under direct I/O is V3. `hyperstor-vhost` takes such buffers (§7).
 
 ### 3.6 vhost-user disks
 
@@ -177,9 +178,9 @@ guest memory                     VMM                         hyperstor-vhost
   disk: the back end runs again what it hadn't answered, from the same
   ring. The controller sends nothing twice itself.
 
-Read in `hyperstor-vhost`, this should work as it is: it maps whatever
+This works with `hyperstor-vhost` as it is (V1, §7): it maps whatever
 regions the table gives, finds rings by the front end's addresses, and
-leaves out of its dirty log what lies past the end of the log. **(V1)**
+leaves out of its dirty log what lies past the end of the log.
 
 ### 3.7 When storage doesn't answer
 
@@ -197,11 +198,23 @@ filesystem then turns read-only. A controller can't ask for more time.
   the guest's limit, so it neither refuses such a VM nor warns about it.
 - **A reset must be safe.** When the guest disables the controller, pages
   it gave to a read may still be written by the back end. The controller
-  reports itself stopped (`CSTS.RDY` 0) only when nothing is under way.
-  `CAP.TO` gives it 127.5 seconds, the most there is. After that the guest
-  gives the disk up, but its memory isn't written behind its back.
-- A VM reset waits in the same way, and then drops the connection. What the
-  back end does with requests it has taken from a closed connection is V4.
+  reports itself stopped (`CSTS.RDY` 0) only when nothing can write them any
+  more. `CAP.TO` gives it 127.5 seconds, the most there is. After that the
+  guest gives the disk up, but its memory isn't written behind its back.
+  - **Files:** when nothing is under way.
+  - **vhost-user disks:** when the back end has answered `GET_VRING_BASE`
+    for each ring, or its process is gone. Closing the connection isn't
+    enough, as it has no answer: the back end may not have seen it yet.
+    `hyperstor-vhost` answers within 35 seconds, even in an outage. It has
+    to be one that leaves the memory alone from then on (V4).
+- **After a reset the controller starts afresh:** it closes the connection,
+  and opens a new one with empty rings and a new in-flight record. With the
+  old record the back end would run the old requests again, into pages the
+  guest has put to another use. The new connection may have to wait for
+  writes the old one had sent, for about 30 seconds, so the controller
+  reports itself ready (`CSTS.RDY` 1) only once it is up.
+- A VM reset, and removing the VM's devices, stop the rings in the same way
+  before the memory is used again.
 
 ### 3.8 Pause, snapshot and migration
 
@@ -288,16 +301,35 @@ merges from upstream stay easy.
 | V6 | What v0.0.14 does with a configuration that has `nvme` | Nothing can be done there; the check in glidex matters more |
 | V7 | Latency and CPU against `virtio-blk`, on a file and on hyperstor, with and without the doorbell buffer | Recorded, for the guide |
 
+**Results of the trial (N1, 2027-01-02).** A front end with its rings,
+headers and statuses in a region of its own ran against `hyperstor-vhost` in
+hyperstor's CI, without a guest (hyperstor#848):
+
+- **V1 holds.** Requests of 256 KiB were served, and the dirty log had the
+  pages of a read's data and nothing of the private region. Requests held
+  while the service was killed were run by the next one from the in-flight
+  record, and each completed once.
+- **V3 holds for `hyperstor-vhost`:** data at an offset of 4 bytes was
+  written and read back right. For files it is still open.
+- **V4 doesn't hold** (hyperstor#847). After an outage the service wrote a
+  held read's data into guest memory, though the connection had closed. From
+  its code, it would do so after `GET_VRING_BASE` too, when the 35 seconds
+  ran out, and an old write could land after a newer one. The fix is in
+  hyperstor#848. §3.7 relies on it: keeping the connection until the requests
+  end, the other way, could take the hour that requests are held. So a VM
+  needs a `hyperstor-vhost` with the fix before it gets an NVMe disk on
+  hyperstor. The VMM can't tell; glidex has to check.
+
 ## 8. Implementation Steps
 
 One pull request each, tested on its own.
 
 | Step | What | Done when |
 |---|---|---|
-| **N1** | A trial of V1 and V4: a small front end with its ring in a region of its own, against a real `hyperstor-vhost` | §3.6 stands, or is changed |
+| **N1** | A trial of V1 and V4: a small front end with its ring in a region of its own, against a real `hyperstor-vhost` | Done: §3.6 stands, §3.7 is changed (§7) |
 | **N2** | The crate: registers, admin commands, I/O queues over files, page lists, reset; unit tests and the fuzz target | Tests pass; an hour of fuzzing finds nothing |
 | **N3** | `--nvme` and `bus=nvme` in the VMM | A Linux guest boots from a namespace through the firmware and through a kernel (V2), with a virtio disk beside it; `fio` with verification passes |
-| **N4** | vhost-user disks | The same on hyperstor. Four writers that read back what they wrote, while the service is restarted and killed over and over, lose nothing |
+| **N4** | vhost-user disks, with the fix of hyperstor#847 | The same on hyperstor. A guest reset during an outage finds its memory unharmed. Four writers that read back what they wrote, while the service is restarted and killed over and over, lose nothing |
 | **N5** | Pause, snapshot, restore and migration | That load through 40 moves between two hosts, with a few ms added to the storage network: no hang, no reset seen by the guest, no lost write |
 | **N6** | The doorbell buffer, counters, the guide | V7 recorded |
 
